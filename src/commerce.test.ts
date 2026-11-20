@@ -1,0 +1,990 @@
+import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { runCli } from "./cli.ts";
+import {
+  CommerceStore,
+  TRACE_COLUMNS,
+  computeWebhookSignature,
+  createCommerceServer,
+  deriveKeyId,
+  generateLicenseKeyPair,
+  normalizeWebhookPayload,
+  signLicense,
+  verifyLicenseOffline,
+  verifyWebhookSignature,
+  type LicensePayload,
+} from "./index.ts";
+
+const LOCAL_TMP_ROOT = fileURLToPath(new URL("../.test-tmp", import.meta.url));
+
+async function startMockServer(
+  handler: (req: {
+    method: string;
+    url: string;
+    headers: Record<string, string | string[] | undefined>;
+    body: unknown;
+  }) => { status?: number; body?: unknown },
+): Promise<{ url: string; close: () => Promise<void>; server: Server }> {
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const parsed = raw ? JSON.parse(raw) : null;
+    const reply = handler({
+      method: req.method ?? "GET",
+      url: req.url ?? "/",
+      headers: req.headers,
+      body: parsed,
+    });
+    const out = JSON.stringify(reply.body ?? { ok: true });
+    res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+    res.end(out);
+  });
+
+  await new Promise<void>((resolvePromise) => {
+    server.listen(0, "127.0.0.1", () => resolvePromise());
+  });
+  const addr = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    server,
+    close: () =>
+      new Promise<void>((resolvePromise, rejectPromise) => {
+        server.close((err) => (err ? rejectPromise(err) : resolvePromise()));
+      }),
+  };
+}
+
+describe("Ed25519 Offline License Authority & Verifier SDK", () => {
+  it("generates deterministic keyId, signs OPCL1 tokens, and enforces offline constraints", () => {
+    const kp = generateLicenseKeyPair();
+    assert.equal(kp.keyId.length, 12);
+    assert.match(kp.keyId, /^[0-9a-f]{12}$/);
+    assert.equal(deriveKeyId(kp.publicKeyPem), kp.keyId);
+
+    const payload: LicensePayload = {
+      licenseId: "lic_demo_001",
+      product: "opc-studio",
+      plan: "pro",
+      customerId: "cust_demo_01",
+      orderId: "ord_demo_01",
+      features: ["offline_mode", "local_llm", "batch_export"],
+      maxDevices: 2,
+      issuedAt: "2026-02-01T00:00:00.000Z",
+      expiresAt: "2027-02-01T00:00:00.000Z",
+    };
+
+    const token = signLicense(payload, kp.privateKeyPem);
+    assert.ok(token.startsWith("OPCL1."));
+    assert.equal(token.split(".").length, 3);
+
+    // Valid verification
+    const ok = verifyLicenseOffline(token, kp.publicKeyPem, {
+      product: "opc-studio",
+      requiredFeature: "local_llm",
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(ok.valid, true);
+    assert.deepEqual(ok.payload, payload);
+
+    // Product mismatch
+    const wrongProduct = verifyLicenseOffline(token, kp.publicKeyPem, {
+      product: "other-product",
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(wrongProduct.valid, false);
+    assert.equal(wrongProduct.reason, "product_mismatch");
+
+    // Expiry rejection
+    const expired = verifyLicenseOffline(token, kp.publicKeyPem, {
+      now: "2027-02-01T00:00:00.000Z",
+    });
+    assert.equal(expired.valid, false);
+    assert.equal(expired.reason, "license_expired");
+
+    // Missing required feature
+    const missingFeat = verifyLicenseOffline(token, kp.publicKeyPem, {
+      requiredFeature: "enterprise_sso",
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(missingFeat.valid, false);
+    assert.equal(missingFeat.reason, "missing_required_feature");
+
+    // Payload tamper rejection
+    const [prefix, pB64, sB64] = token.split(".");
+    const forgedPayloadB64 = Buffer.from(
+      JSON.stringify({ ...payload, maxDevices: 999 }),
+      "utf8",
+    ).toString("base64url");
+    const tamperedPayloadToken = `${prefix}.${forgedPayloadB64}.${sB64}`;
+    const tamperedRes = verifyLicenseOffline(tamperedPayloadToken, kp.publicKeyPem, {
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(tamperedRes.valid, false);
+    assert.equal(tamperedRes.reason, "invalid_signature");
+
+    // Signature tamper rejection
+    const flippedChar = sB64[0] === "A" ? "B" : "A";
+    const tamperedSigToken = `${prefix}.${pB64}.${flippedChar}${sB64.slice(1)}`;
+    const tamperedSigRes = verifyLicenseOffline(tamperedSigToken, kp.publicKeyPem, {
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(tamperedSigRes.valid, false);
+    assert.equal(tamperedSigRes.reason, "invalid_signature");
+
+    // Wrong public key rejection
+    const otherKp = generateLicenseKeyPair();
+    const wrongKeyRes = verifyLicenseOffline(token, otherKp.publicKeyPem, {
+      now: "2026-06-01T00:00:00.000Z",
+    });
+    assert.equal(wrongKeyRes.valid, false);
+    assert.equal(wrongKeyRes.reason, "invalid_signature");
+  });
+});
+
+describe("MoR Payment Webhook Verifier & Normalizer", () => {
+  it("verifies and normalizes Lemon Squeezy order and refund webhooks", () => {
+    const secret = "whsec_ls_synthetic_test";
+    const rawOrder = JSON.stringify({
+      meta: {
+        event_name: "order_created",
+        custom_data: {
+          product: "opc-writer",
+          plan: "pro_annual",
+          customer_id: "cust_ls_01",
+          features: "ai_draft,offline_sync",
+          max_devices: 3,
+          expires_at: "2027-05-01T00:00:00.000Z",
+        },
+      },
+      data: {
+        id: "ls_ord_9001",
+        attributes: {
+          currency: "usd",
+          total: 9900,
+          fee: 545,
+          created_at: "2026-05-01T12:00:00.000Z",
+          urls: {
+            receipt: "https://example.com/ls/receipt/ls_ord_9001",
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature("lemonsqueezy", rawOrder, secret);
+    assert.equal(verifyWebhookSignature("lemonsqueezy", rawOrder, sig, secret), true);
+    assert.equal(verifyWebhookSignature("lemonsqueezy", `${rawOrder} `, sig, secret), false);
+    assert.equal(verifyWebhookSignature("lemonsqueezy", rawOrder, sig, "wrong_secret"), false);
+
+    const normalizedOrder = normalizeWebhookPayload("lemonsqueezy", JSON.parse(rawOrder));
+    assert.equal(normalizedOrder.kind, "order");
+    assert.equal(normalizedOrder.provider, "lemonsqueezy");
+    assert.equal(normalizedOrder.orderId, "ls_ord_9001");
+    assert.equal(normalizedOrder.product, "opc-writer");
+    assert.equal(normalizedOrder.plan, "pro_annual");
+    assert.equal(normalizedOrder.customerId, "cust_ls_01");
+    assert.equal(normalizedOrder.currency, "USD");
+    assert.equal(normalizedOrder.grossMinor, 9900);
+    assert.equal(normalizedOrder.feeMinor, 545);
+    assert.deepEqual(normalizedOrder.features, ["ai_draft", "offline_sync"]);
+    assert.equal(normalizedOrder.maxDevices, 3);
+
+    const rawRefund = JSON.stringify({
+      meta: {
+        event_name: "order_refunded",
+        custom_data: {
+          product: "opc-writer",
+          customer_id: "cust_ls_01",
+        },
+      },
+      data: {
+        id: "ls_ord_9001",
+        attributes: {
+          currency: "USD",
+          refunded_amount: 9900,
+          status: "refunded",
+          updated_at: "2026-05-03T12:00:00.000Z",
+        },
+      },
+    });
+    const normalizedRefund = normalizeWebhookPayload("lemonsqueezy", JSON.parse(rawRefund));
+    assert.equal(normalizedRefund.kind, "refund");
+    assert.equal(normalizedRefund.orderId, "ls_ord_9001");
+    assert.equal(normalizedRefund.amountMinor, 9900);
+  });
+
+  it("verifies and normalizes Paddle ts=...;h1=... order and adjustment refund webhooks", () => {
+    const secret = "pdl_ntfset_synthetic_test";
+    const rawPaddleOrder = JSON.stringify({
+      event_id: "evt_pdl_01",
+      event_type: "transaction.completed",
+      occurred_at: "2026-05-02T08:30:00.000Z",
+      data: {
+        id: "txn_pdl_1001",
+        customer_id: "ctm_demo_02",
+        currency_code: "USD",
+        custom_data: {
+          product: "opc-vision",
+          plan: "lifetime",
+          features: ["hd_render", "commercial_use"],
+          maxDevices: 2,
+        },
+        details: {
+          totals: {
+            grand_total: "5900",
+            fee: "345",
+            currency_code: "USD",
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature("paddle", rawPaddleOrder, secret, {
+      timestampSeconds: 1777710600,
+    });
+    assert.match(sig, /^ts=1777710600;h1=[0-9a-f]{64}$/);
+    assert.equal(verifyWebhookSignature("paddle", rawPaddleOrder, sig, secret), true);
+    assert.equal(verifyWebhookSignature("paddle", rawPaddleOrder, "ts=1777710600;h1=deadbeef", secret), false);
+
+    const normOrder = normalizeWebhookPayload("paddle", JSON.parse(rawPaddleOrder));
+    assert.equal(normOrder.kind, "order");
+    assert.equal(normOrder.orderId, "txn_pdl_1001");
+    assert.equal(normOrder.grossMinor, 5900);
+    assert.equal(normOrder.feeMinor, 345);
+    assert.equal(normOrder.maxDevices, 2);
+
+    const rawPaddleRefund = JSON.stringify({
+      event_id: "evt_pdl_02",
+      event_type: "adjustment.updated",
+      occurred_at: "2026-05-04T08:30:00.000Z",
+      data: {
+        id: "adj_pdl_2001",
+        transaction_id: "txn_pdl_1001",
+        action: "refund",
+        customer_id: "ctm_demo_02",
+        currency_code: "USD",
+        reason: "customer_request",
+        custom_data: { product: "opc-vision" },
+        totals: { total: "5900" },
+      },
+    });
+    const normRefund = normalizeWebhookPayload("paddle", JSON.parse(rawPaddleRefund));
+    assert.equal(normRefund.kind, "refund");
+    assert.equal(normRefund.refundId, "adj_pdl_2001");
+    assert.equal(normRefund.orderId, "txn_pdl_1001");
+    assert.equal(normRefund.amountMinor, 5900);
+  });
+
+  it("verifies and normalizes Creem and Generic webhooks safely", () => {
+    const creemSecret = "creem_whsec_synthetic";
+    const rawCreem = JSON.stringify({
+      id: "evt_creem_101",
+      eventType: "checkout.completed",
+      created_at: 1777720000000,
+      object: {
+        id: "chk_creem_101",
+        order: {
+          id: "ord_creem_101",
+          amount: 2900,
+          fee: 190,
+          currency: "USD",
+        },
+        customer: {
+          id: "cust_creem_01",
+        },
+        metadata: {
+          product: "opc-agent",
+          plan: "starter",
+          features: ["cli", "mcp"],
+          maxDevices: 1,
+        },
+      },
+    });
+
+    const creemSig = computeWebhookSignature("creem", rawCreem, creemSecret);
+    assert.equal(verifyWebhookSignature("creem", rawCreem, creemSig, creemSecret), true);
+    const normCreem = normalizeWebhookPayload("creem", JSON.parse(rawCreem));
+    assert.equal(normCreem.kind, "order");
+    assert.equal(normCreem.orderId, "ord_creem_101");
+    assert.equal(normCreem.grossMinor, 2900);
+    assert.equal(normCreem.feeMinor, 190);
+
+    // Generic unsigned safety check
+    assert.equal(verifyWebhookSignature("generic", "{}", undefined, undefined), false);
+    assert.equal(
+      verifyWebhookSignature("generic", "{}", undefined, undefined, { allowUnsignedGeneric: true }),
+      true,
+    );
+  });
+});
+
+describe("SQLite Key Persistence & Full HTTP Commercial Lifecycle", () => {
+  it("persists Ed25519 keypair across restarts in SQLite", () => {
+    const dbFile = join(LOCAL_TMP_ROOT, "persist-check.db");
+    rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+    try {
+      const store1 = new CommerceStore(dbFile);
+      const key1 = store1.getPublicKey();
+      const { license } = store1.recordOrder({
+        product: "opc-persist",
+        orderId: "ord_p_1",
+        customerId: "cust_p_1",
+        grossMinor: 1900,
+      });
+      store1.close();
+
+      const store2 = new CommerceStore(dbFile);
+      const key2 = store2.getPublicKey();
+      assert.equal(key2.keyId, key1.keyId);
+      assert.equal(key2.publicKeyPem, key1.publicKeyPem);
+      const verifyAfterRestart = store2.verifyLicense(license.licenseKey, {
+        product: "opc-persist",
+      });
+      assert.equal(verifyAfterRestart.valid, true);
+      store2.close();
+    } finally {
+      rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+    }
+  });
+
+  it("executes end-to-end HTTP lifecycle: order -> license -> seat limits -> FinOps margin -> refund -> opc-os & data_analysis bridges", async () => {
+    const opcOsCalls: Array<{ url: string; auth: string | undefined; body: unknown }> = [];
+    const dataAnalysisCalls: Array<{ url: string; body: unknown }> = [];
+
+    const mockOpcOs = await startMockServer((req) => {
+      opcOsCalls.push({
+        url: req.url,
+        auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        body: req.body,
+      });
+      return { status: 200, body: { accepted: true } };
+    });
+
+    const mockDataAnalysis = await startMockServer((req) => {
+      dataAnalysisCalls.push({ url: req.url, body: req.body });
+      return { status: 200, body: { imported: true } };
+    });
+
+    const paddleSecret = "pdl_secret_http_test";
+    const store = new CommerceStore(":memory:");
+    const app = createCommerceServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      webhookSecrets: {
+        paddle: paddleSecret,
+      },
+      opcOsUrl: mockOpcOs.url,
+      opcOsToken: "tok_synthetic_opc_os",
+      opcOsTrialId: "trial_saas_2026",
+      dataAnalysisUrl: mockDataAnalysis.url,
+    });
+
+    const { url: baseUrl } = await app.start(0, "127.0.0.1");
+
+    try {
+      // 1. Health & CORS check
+      const healthRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: "http://localhost:3000" },
+      });
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get("access-control-allow-origin"), "http://localhost:3000");
+      const healthJson = (await healthRes.json()) as {
+        ok: boolean;
+        service: string;
+        keyId: string;
+        publicKeyPem: string;
+      };
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.service, "opc-commerce-kit");
+
+      const pubKeyRes = await fetch(`${baseUrl}/api/v1/public-key`);
+      const pubKeyJson = (await pubKeyRes.json()) as { keyId: string; publicKeyPem: string };
+      assert.equal(pubKeyJson.keyId, healthJson.keyId);
+
+      // 2. Create order (gross $49.00 = 4900, MoR fee $2.95 = 295, maxDevices = 2)
+      const orderPayload = {
+        product: "opc-coder",
+        orderId: "ord_http_01",
+        provider: "lemonsqueezy",
+        plan: "pro",
+        customerId: "cust_demo_01",
+        currency: "USD",
+        grossMinor: 4900,
+        feeMinor: 295,
+        features: ["agent_loop", "offline_eval"],
+        maxDevices: 2,
+        at: "2026-06-10T10:00:00.000Z",
+        reference: "https://example.com/orders/ord_http_01",
+      };
+
+      const createOrderRes = await fetch(`${baseUrl}/api/v1/orders`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(orderPayload),
+      });
+      assert.equal(createOrderRes.status, 201);
+      const createdOrderData = (await createOrderRes.json()) as {
+        created: boolean;
+        order: { orderId: string; licenseId: string };
+        license: { licenseId: string; licenseKey: string; maxDevices: number };
+        sync: { ok: boolean };
+      };
+      assert.equal(createdOrderData.created, true);
+      assert.equal(createdOrderData.sync.ok, true);
+
+      // Idempotent duplicate order check
+      const dupOrderRes = await fetch(`${baseUrl}/api/v1/orders`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(orderPayload),
+      });
+      assert.equal(dupOrderRes.status, 200);
+      const dupOrderData = (await dupOrderRes.json()) as {
+        created: boolean;
+        license: { licenseId: string };
+      };
+      assert.equal(dupOrderData.created, false);
+      assert.equal(dupOrderData.license.licenseId, createdOrderData.license.licenseId);
+
+      // Verify mock opc-os received growth event + trial receipt evidence
+      assert.equal(opcOsCalls.length, 4); // 2 per POST /api/v1/orders call
+      assert.equal(opcOsCalls[0]?.url, "/api/zoom/growth/events");
+      assert.equal(opcOsCalls[0]?.auth, "Bearer tok_synthetic_opc_os");
+      assert.deepEqual(opcOsCalls[0]?.body, {
+        product: "opc-coder",
+        customerId: "cust_demo_01",
+        eventId: "commerce-order-ord_http_01",
+        kind: "order",
+        orderId: "ord_http_01",
+        at: "2026-06-10T10:00:00.000Z",
+        reference: "https://example.com/orders/ord_http_01",
+      });
+      assert.equal(opcOsCalls[1]?.url, "/api/opc/business/trials/trial_saas_2026/evidence");
+      assert.deepEqual(opcOsCalls[1]?.body, {
+        eventId: "receipt-ord_http_01",
+        kind: "receipt",
+        currency: "USD",
+        minor: 4900,
+        note: "订单收款 ord_http_01 (pro)",
+        reference: "https://example.com/orders/ord_http_01",
+      });
+
+      // 3. Offline verification using public key from /api/v1/public-key
+      const licenseKey = createdOrderData.license.licenseKey;
+      const offlineVerify = verifyLicenseOffline(licenseKey, pubKeyJson.publicKeyPem, {
+        product: "opc-coder",
+        requiredFeature: "agent_loop",
+      });
+      assert.equal(offlineVerify.valid, true);
+
+      // 4. Device seat limit enforcement (maxDevices = 2)
+      // Activate device 1
+      const act1 = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseKey,
+          deviceId: "dev_macbook_01",
+          deviceName: "Demo MacBook Pro",
+        }),
+      });
+      assert.equal(act1.status, 200);
+      const act1Json = (await act1.json()) as { ok: boolean; activeDevices: number };
+      assert.equal(act1Json.ok, true);
+      assert.equal(act1Json.activeDevices, 1);
+
+      // Re-activate device 1 (idempotent)
+      const act1Repeat = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseKey,
+          deviceId: "dev_macbook_01",
+          deviceName: "Demo MacBook Pro",
+        }),
+      });
+      assert.equal(act1Repeat.status, 200);
+      const act1RepeatJson = (await act1Repeat.json()) as {
+        ok: boolean;
+        idempotent: boolean;
+        activeDevices: number;
+      };
+      assert.equal(act1RepeatJson.idempotent, true);
+      assert.equal(act1RepeatJson.activeDevices, 1);
+
+      // Activate device 2
+      const act2 = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseKey,
+          deviceId: "dev_workstation_02",
+          deviceName: "Demo Studio Workstation",
+        }),
+      });
+      assert.equal(act2.status, 200);
+      const act2Json = (await act2.json()) as { ok: boolean; activeDevices: number };
+      assert.equal(act2Json.activeDevices, 2);
+
+      // Device 3 blocked by maxDevices=2
+      const act3Blocked = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseKey,
+          deviceId: "dev_laptop_03",
+          deviceName: "Third Device",
+        }),
+      });
+      assert.equal(act3Blocked.status, 409);
+      const act3BlockedJson = (await act3Blocked.json()) as { ok: boolean; reason: string };
+      assert.equal(act3BlockedJson.ok, false);
+      assert.equal(act3BlockedJson.reason, "seat_limit_exceeded");
+
+      // Deactivate device 1 -> frees 1 seat -> Device 3 succeeds!
+      const deact1 = await fetch(`${baseUrl}/api/v1/licenses/deactivate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ licenseKey, deviceId: "dev_macbook_01" }),
+      });
+      assert.equal(deact1.status, 200);
+
+      const act3Allowed = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseKey,
+          deviceId: "dev_laptop_03",
+          deviceName: "Third Device",
+        }),
+      });
+      assert.equal(act3Allowed.status, 200);
+      const act3AllowedJson = (await act3Allowed.json()) as { ok: boolean; activeDevices: number };
+      assert.equal(act3AllowedJson.ok, true);
+      assert.equal(act3AllowedJson.activeDevices, 2);
+
+      // 5. Record second order via signed Paddle webhook ($51.00 = 5100, MoR fee = 305)
+      // Total gross = 4900 + 5100 = 10000 ($100.00), total mor_fee = 295 + 305 = 600
+      const rawWebhookOrder = JSON.stringify({
+        event_id: "evt_pdl_live_1",
+        event_type: "transaction.completed",
+        occurred_at: "2026-06-11T10:00:00.000Z",
+        data: {
+          id: "ord_http_02",
+          customer_id: "cust_demo_02",
+          currency_code: "USD",
+          custom_data: {
+            product: "opc-coder",
+            plan: "pro",
+            features: ["agent_loop"],
+            maxDevices: 1,
+          },
+          details: {
+            totals: {
+              grand_total: "5100",
+              fee: "305",
+              currency_code: "USD",
+            },
+          },
+        },
+      });
+      const paddleSig = computeWebhookSignature("paddle", rawWebhookOrder, paddleSecret, {
+        timestampSeconds: 1781172000,
+      });
+      const whRes = await fetch(`${baseUrl}/api/v1/webhooks/paddle`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "paddle-signature": paddleSig,
+        },
+        body: rawWebhookOrder,
+      });
+      assert.equal(whRes.status, 200);
+
+      // 6. Record FinOps LLM token cost ($14.00 = 1400)
+      // Total COGS = 600 (mor_fee) + 1400 (llm_tokens) = 2000
+      // Net before refund = 10000 - 2000 = 8000 -> grossMarginPct = 80%
+      const costRes = await fetch(`${baseUrl}/api/v1/costs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          costId: "cost_llm_june",
+          product: "opc-coder",
+          category: "llm_tokens",
+          currency: "USD",
+          amountMinor: 1400,
+          note: "June LLM inference tokens",
+        }),
+      });
+      assert.equal(costRes.status, 201);
+
+      const summaryBeforeRefundRes = await fetch(`${baseUrl}/api/v1/summary?product=opc-coder`);
+      const summaryBefore = (await summaryBeforeRefundRes.json()) as {
+        orderCount: number;
+        refundCount: number;
+        activeLicenses: number;
+        revokedLicenses: number;
+        activeDevices: number;
+        currencies: Array<{
+          currency: string;
+          grossMinor: number;
+          refundMinor: number;
+          costMinor: number;
+          costByCategory: Record<string, number>;
+          netMinor: number;
+          grossMarginPct: number | null;
+        }>;
+      };
+      assert.equal(summaryBefore.orderCount, 2);
+      assert.equal(summaryBefore.activeLicenses, 2);
+      assert.equal(summaryBefore.activeDevices, 2);
+      assert.equal(summaryBefore.currencies[0]?.grossMinor, 10000);
+      assert.equal(summaryBefore.currencies[0]?.costMinor, 2000);
+      assert.equal(summaryBefore.currencies[0]?.costByCategory.mor_fee, 600);
+      assert.equal(summaryBefore.currencies[0]?.costByCategory.llm_tokens, 1400);
+      assert.equal(summaryBefore.currencies[0]?.netMinor, 8000);
+      assert.equal(summaryBefore.currencies[0]?.grossMarginPct, 80);
+
+      // 7. Refund first order ($49.00 = 4900) -> revokes first license & deactivates its 2 seats!
+      const refundRes = await fetch(`${baseUrl}/api/v1/refunds`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-coder",
+          refundId: "rfnd_http_01",
+          orderId: "ord_http_01",
+          amountMinor: 4900,
+          reason: "customer_changed_mind",
+          at: "2026-06-12T10:00:00.000Z",
+        }),
+      });
+      assert.equal(refundRes.status, 201);
+
+      // Online verify & activate now reject the refunded license
+      const verifyRevokedRes = await fetch(`${baseUrl}/api/v1/licenses/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: licenseKey }),
+      });
+      const verifyRevokedJson = (await verifyRevokedRes.json()) as {
+        valid: boolean;
+        reason: string;
+      };
+      assert.equal(verifyRevokedJson.valid, false);
+      assert.equal(verifyRevokedJson.reason, "license_revoked");
+
+      const actAfterRefund = await fetch(`${baseUrl}/api/v1/licenses/activate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ licenseKey, deviceId: "dev_new_04" }),
+      });
+      assert.equal(actAfterRefund.status, 403);
+
+      // Summary after refund: netRevenue = 10000 - 4900 = 5100; netMinor = 5100 - 2000 = 3100
+      const summaryAfterRes = await fetch(`${baseUrl}/api/v1/summary?product=opc-coder`);
+      const summaryAfter = (await summaryAfterRes.json()) as {
+        refundCount: number;
+        activeLicenses: number;
+        revokedLicenses: number;
+        activeDevices: number;
+        currencies: Array<{
+          refundMinor: number;
+          netMinor: number;
+          grossMarginPct: number | null;
+        }>;
+      };
+      assert.equal(summaryAfter.refundCount, 1);
+      assert.equal(summaryAfter.activeLicenses, 1);
+      assert.equal(summaryAfter.revokedLicenses, 1);
+      assert.equal(summaryAfter.activeDevices, 0);
+      assert.equal(summaryAfter.currencies[0]?.refundMinor, 4900);
+      assert.equal(summaryAfter.currencies[0]?.netMinor, 3100);
+      assert.equal(summaryAfter.currencies[0]?.grossMarginPct, 60.78);
+
+      // 8. Export 17-column traces & sync to data_analysis + re-sync opc-os
+      const tracesRes = await fetch(`${baseUrl}/api/v1/export/traces?product=opc-coder`);
+      assert.equal(tracesRes.status, 200);
+      const tracesJson = (await tracesRes.json()) as {
+        columns: string[];
+        count: number;
+        records: Array<Record<string, unknown>>;
+      };
+      assert.deepEqual(tracesJson.columns, [...TRACE_COLUMNS]);
+      // 2 orders + 3 distinct devices activated on order 1 + 1 refund = 6 trace events
+      assert.equal(tracesJson.count, 6);
+      for (const rec of tracesJson.records) {
+        assert.deepEqual(Object.keys(rec), [...TRACE_COLUMNS]);
+        assert.equal(typeof rec.properties, "string");
+        assert.doesNotThrow(() => JSON.parse(String(rec.properties)));
+      }
+
+      const syncDaRes = await fetch(`${baseUrl}/api/v1/sync/data-analysis`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-coder",
+          sessionId: "sess_demo_finops",
+          datasetName: "opc_coder_traces",
+        }),
+      });
+      assert.equal(syncDaRes.status, 200);
+      assert.equal(dataAnalysisCalls.length, 1);
+      assert.equal(dataAnalysisCalls[0]?.url, "/api/v1/import/traces");
+      const daBody = dataAnalysisCalls[0]?.body as {
+        session_id: string;
+        dataset_name: string;
+        records: unknown[];
+      };
+      assert.equal(daBody.session_id, "sess_demo_finops");
+      assert.equal(daBody.dataset_name, "opc_coder_traces");
+      assert.equal(daBody.records.length, 6);
+
+      const resyncOpcRes = await fetch(`${baseUrl}/api/v1/sync/opc-os`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ product: "opc-coder" }),
+      });
+      assert.equal(resyncOpcRes.status, 200);
+      const resyncOpcJson = (await resyncOpcRes.json()) as { ok: boolean; syncedCount: number };
+      assert.equal(resyncOpcJson.ok, true);
+      assert.equal(resyncOpcJson.syncedCount, 2);
+
+      // 9. Manual license issue & revoke + Generic webhook unsigned rejection vs sandbox
+      const manualIssueRes = await fetch(`${baseUrl}/api/v1/licenses/issue`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-coder",
+          customerId: "cust_partner_01",
+          plan: "partner",
+          features: ["agent_loop"],
+          maxDevices: 5,
+        }),
+      });
+      assert.equal(manualIssueRes.status, 201);
+      const manualIssueJson = (await manualIssueRes.json()) as {
+        license: { licenseId: string; licenseKey: string };
+      };
+
+      const manualRevokeRes = await fetch(`${baseUrl}/api/v1/licenses/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          licenseId: manualIssueJson.license.licenseId,
+          reason: "partner_expired",
+        }),
+      });
+      assert.equal(manualRevokeRes.status, 200);
+
+      // Unsigned generic webhook is rejected by default (401), accepted via explicit /sandbox
+      const unsignedGenericRes = await fetch(`${baseUrl}/api/v1/webhooks/generic`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-coder",
+          orderId: "ord_gen_blocked",
+          customerId: "cust_demo_03",
+          grossMinor: 1000,
+        }),
+      });
+      assert.equal(unsignedGenericRes.status, 401);
+
+      const sandboxGenericRes = await fetch(`${baseUrl}/api/v1/webhooks/generic/sandbox`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-coder",
+          orderId: "ord_gen_sandbox_1",
+          customerId: "cust_demo_03",
+          grossMinor: 1000,
+        }),
+      });
+      assert.equal(sandboxGenericRes.status, 200);
+    } finally {
+      await app.close();
+      store.close();
+      await mockOpcOs.close();
+      await mockDataAnalysis.close();
+    }
+  });
+
+  it("supports CLI commands (keygen, order, cost, summary, issue, verify, export-traces, sync)", async () => {
+    const cliDb = join(LOCAL_TMP_ROOT, "cli-test.db");
+    const keysDir = join(LOCAL_TMP_ROOT, "keys");
+    const tracesOut = join(LOCAL_TMP_ROOT, "traces.json");
+    rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+
+    const runSilent = async (args: string[]): Promise<{ code: number; out: string }> => {
+      let buf = "";
+      const code = await runCli(args, {
+        stdout: (chunk) => {
+          buf += chunk;
+        },
+      });
+      return { code, out: buf };
+    };
+
+    const mockSyncTarget = await startMockServer(() => ({ status: 200, body: { ok: true } }));
+
+    try {
+      const kg = await runSilent(["keygen", "--out-dir", keysDir]);
+      assert.equal(kg.code, 0);
+      const kgJson = JSON.parse(kg.out) as {
+        keyId: string;
+        publicKeyPath: string;
+        privateKeyPath: string;
+      };
+      assert.equal(kgJson.keyId.length, 12);
+
+      const offlineIssue = await runSilent([
+        "issue",
+        "--product",
+        "opc-cli-app",
+        "--customer",
+        "cust_offline_1",
+        "--features",
+        "cli,offline",
+        "--private-key-file",
+        kgJson.privateKeyPath,
+      ]);
+      assert.equal(offlineIssue.code, 0);
+      const offlineIssueJson = JSON.parse(offlineIssue.out) as { licenseKey: string };
+
+      const offlineVerify = await runSilent([
+        "verify",
+        "--token",
+        offlineIssueJson.licenseKey,
+        "--public-key-file",
+        kgJson.publicKeyPath,
+        "--product",
+        "opc-cli-app",
+        "--feature",
+        "offline",
+      ]);
+      assert.equal(offlineVerify.code, 0);
+
+      assert.equal(
+        (
+          await runSilent([
+            "order",
+            "--db",
+            cliDb,
+            "--product",
+            "opc-cli-app",
+            "--order-id",
+            "ord_cli_1",
+            "--customer",
+            "cust_cli_1",
+            "--gross-minor",
+            "3000",
+            "--fee-minor",
+            "200",
+          ])
+        ).code,
+        0,
+      );
+
+      assert.equal(
+        (
+          await runSilent([
+            "cost",
+            "--db",
+            cliDb,
+            "--product",
+            "opc-cli-app",
+            "--category",
+            "llm_tokens",
+            "--amount-minor",
+            "300",
+            "--note",
+            "CLI synthetic test",
+          ])
+        ).code,
+        0,
+      );
+
+      const sumRes = await runSilent(["summary", "--db", cliDb, "--product", "opc-cli-app"]);
+      assert.equal(sumRes.code, 0);
+      const sumJson = JSON.parse(sumRes.out) as {
+        currencies: Array<{ netMinor: number; grossMarginPct: number }>;
+      };
+      assert.equal(sumJson.currencies[0]?.netMinor, 2500);
+      assert.equal(sumJson.currencies[0]?.grossMarginPct, 83.33);
+
+      assert.equal(
+        (
+          await runSilent([
+            "export-traces",
+            "--db",
+            cliDb,
+            "--product",
+            "opc-cli-app",
+            "--out",
+            tracesOut,
+          ])
+        ).code,
+        0,
+      );
+
+      const syncRes = await runSilent([
+        "sync",
+        "--db",
+        cliDb,
+        "--target",
+        "all",
+        "--opc-os-url",
+        mockSyncTarget.url,
+        "--opc-os-token",
+        "tok_cli_demo",
+        "--data-analysis-url",
+        mockSyncTarget.url,
+      ]);
+      assert.equal(syncRes.code, 0);
+
+      const checkStore = new CommerceStore(cliDb);
+      const licenses = checkStore.listLicenses("opc-cli-app");
+      checkStore.close();
+      assert.equal(licenses.length, 1);
+
+      assert.equal(
+        (
+          await runSilent([
+            "verify",
+            "--db",
+            cliDb,
+            "--token",
+            licenses[0]!.licenseKey,
+            "--product",
+            "opc-cli-app",
+          ])
+        ).code,
+        0,
+      );
+      assert.equal(
+        (
+          await runSilent([
+            "verify",
+            "--db",
+            cliDb,
+            "--token",
+            licenses[0]!.licenseKey,
+            "--product",
+            "wrong-app",
+          ])
+        ).code,
+        1,
+      );
+    } finally {
+      await mockSyncTarget.close();
+      rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+    }
+  });
+});

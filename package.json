@@ -1,0 +1,47 @@
+{
+  "name": "opc-commerce-kit",
+  "version": "0.1.0",
+  "description": "Zero-dependency commercial monetization, Ed25519 offline license authority, MoR webhook normalizer, and FinOps unit economics engine for One-Person Companies (OPC).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=23.6.0"
+  },
+  "bin": {
+    "opc-commerce": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./license": "./src/license.ts",
+    "./providers": "./src/providers.ts",
+    "./store": "./src/store.ts",
+    "./bridge": "./src/bridge.ts",
+    "./server": "./src/server.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/magele758/opc-commerce-kit.git"
+  },
+  "keywords": [
+    "opc",
+    "license",
+    "ed25519",
+    "offline-licensing",
+    "lemonsqueezy",
+    "paddle",
+    "creem",
+    "finops",
+    "unit-economics",
+    "monetization",
+    "sqlite"
+  ],
+  "scripts": {
+    "start": "node src/cli.ts serve",
+    "test": "node --test src/*.test.ts"
+  }
+}
