@@ -212,6 +212,7 @@ opc-commerce verify --token <OPCL1...> [--product <slug>] [--feature <name>] [--
 opc-commerce order --product <slug> --order-id <id> --customer <id> --gross-minor <cents> [--fee-minor <cents>]
 opc-commerce cost --product <slug> --category <llm_tokens|infra|channel_fee|mor_fee|other> --amount-minor <cents>
 opc-commerce summary [--product <slug>]
+opc-commerce export-ledger [--db data/commerce.db] [--format json|csv] [--product <slug>] [--out ledger.csv]
 opc-commerce export-traces [--product <slug>] [--out traces.json]
 opc-commerce sync [--target all|opc-os|data-analysis] [--product <slug>]
 ```

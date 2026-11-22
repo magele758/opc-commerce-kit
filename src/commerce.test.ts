@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -8,15 +8,19 @@ import { fileURLToPath } from "node:url";
 import { runCli } from "./cli.ts";
 import {
   CommerceStore,
+  LEDGER_COLUMNS,
   TRACE_COLUMNS,
   computeWebhookSignature,
   createCommerceServer,
   deriveKeyId,
+  escapeCsvCell,
+  formatLedgerCsv,
   generateLicenseKeyPair,
   normalizeWebhookPayload,
   signLicense,
   verifyLicenseOffline,
   verifyWebhookSignature,
+  type LedgerEntry,
   type LicensePayload,
 } from "./index.ts";
 
@@ -984,6 +988,229 @@ describe("SQLite Key Persistence & Full HTTP Commercial Lifecycle", () => {
       );
     } finally {
       await mockSyncTarget.close();
+      rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Financial Ledger Export (JSON & CSV + Spreadsheet Formula-Injection Defense)", () => {
+  it("escapes RFC-4180 CSV fields and neutralizes formula-injection prefixes (=, +, -, @)", () => {
+    assert.equal(escapeCsvCell("=CMD(' /C calc'!A0)"), "'=CMD(' /C calc'!A0)");
+    assert.equal(escapeCsvCell('=CMD("calc", 1)'), `"'=CMD(""calc"", 1)"`);
+    assert.equal(escapeCsvCell("+SUM(A1:A10)"), "'+SUM(A1:A10)");
+    assert.equal(escapeCsvCell("-1+2"), "'-1+2");
+    assert.equal(escapeCsvCell("@SUM(1,2)"), `"'@SUM(1,2)"`);
+    assert.equal(escapeCsvCell("\t=1+1"), "'\t=1+1");
+    assert.equal(escapeCsvCell(-250), "-250");
+    assert.equal(escapeCsvCell('note, with "quotes"\nand newline'), `"note, with ""quotes""\nand newline"`);
+
+    const entries: LedgerEntry[] = [
+      {
+        timestamp: "2026-07-01T10:00:00.000Z",
+        entry_type: "order",
+        id: "=ord_injected",
+        product: "+opc-tax",
+        currency: "USD",
+        amount_minor: 4900,
+        fee_minor: 295,
+        category_or_provider: "-manual",
+        reference: '@SUM("A1",1)',
+      },
+    ];
+
+    const csv = formatLedgerCsv(entries);
+    const lines = csv.split("\n");
+    assert.equal(lines.length, 2);
+    assert.equal(
+      lines[0],
+      "timestamp,entry_type,id,product,currency,amount_minor,fee_minor,category_or_provider,reference",
+    );
+    assert.equal(
+      lines[1],
+      `2026-07-01T10:00:00.000Z,order,'=ord_injected,'+opc-tax,USD,4900,295,'-manual,"'@SUM(""A1"",1)"`,
+    );
+  });
+
+  it("exports chronological orders & FinOps COGS via CLI in JSON and CSV with product filtering and --out", async () => {
+    const ledgerDb = join(LOCAL_TMP_ROOT, "ledger-test.db");
+    const csvOutPath = join(LOCAL_TMP_ROOT, "exports", "ledger.csv");
+    const jsonOutPath = join(LOCAL_TMP_ROOT, "exports", "ledger.json");
+    rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
+
+    const runSilent = async (args: string[]): Promise<{ code: number; out: string }> => {
+      let buf = "";
+      const code = await runCli(args, {
+        stdout: (chunk) => {
+          buf += chunk;
+        },
+      });
+      return { code, out: buf };
+    };
+
+    try {
+      // Help text lists export-ledger
+      const helpRes = await runSilent(["--help"]);
+      assert.equal(helpRes.code, 0);
+      assert.match(helpRes.out, /export-ledger/);
+
+      // Seed out-of-order orders and COGS across two products, including formula-injection payloads
+      const store = new CommerceStore(ledgerDb);
+      store.recordCost({
+        costId: "cost_llm_01",
+        product: "opc-alpha",
+        category: "llm_tokens",
+        currency: "USD",
+        amountMinor: 450,
+        at: "2026-07-03T12:00:00.000Z",
+        reference: "=CMD(' /C calc'!A0)",
+      });
+      store.recordOrder({
+        product: "opc-alpha",
+        orderId: "ord_alpha_01",
+        provider: "lemonsqueezy",
+        customerId: "cust_01",
+        currency: "USD",
+        grossMinor: 4900,
+        feeMinor: 295,
+        at: "2026-07-01T09:00:00.000Z",
+        reference: "https://example.com/receipts/ord_alpha_01",
+      });
+      store.recordOrder({
+        product: "opc-beta",
+        orderId: "ord_beta_01",
+        provider: "paddle",
+        customerId: "cust_02",
+        currency: "USD",
+        grossMinor: 9900,
+        feeMinor: 0,
+        at: "2026-07-02T15:30:00.000Z",
+        reference: '+HYPERLINK("http://evil.example","open")',
+      });
+      store.recordCost({
+        costId: "cost_infra_01",
+        product: "opc-alpha",
+        category: "infra",
+        currency: "USD",
+        amountMinor: 1200,
+        at: "2026-07-02T10:00:00.000Z",
+        reference: "fly.io, prod",
+      });
+      store.close();
+
+      // 1. Default JSON export (all products, sorted chronologically)
+      const jsonAllRes = await runSilent(["export-ledger", "--db", ledgerDb]);
+      assert.equal(jsonAllRes.code, 0);
+      const jsonAll = JSON.parse(jsonAllRes.out) as {
+        columns: string[];
+        count: number;
+        entries: LedgerEntry[];
+      };
+      assert.deepEqual(jsonAll.columns, [...LEDGER_COLUMNS]);
+      // 2 orders + 1 auto-recorded mor_fee + 2 explicit costs = 5 entries
+      assert.equal(jsonAll.count, 5);
+      assert.deepEqual(
+        jsonAll.entries.map((e) => [e.timestamp, e.entry_type, e.id, e.amount_minor, e.fee_minor]),
+        [
+          ["2026-07-01T09:00:00.000Z", "order", "ord_alpha_01", 4900, 295],
+          [
+            "2026-07-01T09:00:00.000Z",
+            "cost",
+            jsonAll.entries[1]!.id,
+            295,
+            0,
+          ],
+          ["2026-07-02T10:00:00.000Z", "cost", "cost_infra_01", 1200, 0],
+          ["2026-07-02T15:30:00.000Z", "order", "ord_beta_01", 9900, 0],
+          ["2026-07-03T12:00:00.000Z", "cost", "cost_llm_01", 450, 0],
+        ],
+      );
+      assert.match(jsonAll.entries[1]!.id, /^mor_fee_/);
+      assert.equal(jsonAll.entries[1]!.category_or_provider, "mor_fee");
+      for (const entry of jsonAll.entries) {
+        assert.deepEqual(Object.keys(entry), [...LEDGER_COLUMNS]);
+      }
+
+      // 2. Product-filtered JSON export + --out
+      const jsonAlphaOutRes = await runSilent([
+        "export-ledger",
+        "--db",
+        ledgerDb,
+        "--format",
+        "json",
+        "--product",
+        "opc-alpha",
+        "--out",
+        jsonOutPath,
+      ]);
+      assert.equal(jsonAlphaOutRes.code, 0);
+      const jsonAlphaReceipt = JSON.parse(jsonAlphaOutRes.out) as {
+        ok: boolean;
+        format: string;
+        count: number;
+      };
+      assert.equal(jsonAlphaReceipt.ok, true);
+      assert.equal(jsonAlphaReceipt.format, "json");
+      assert.equal(jsonAlphaReceipt.count, 4);
+      const savedJson = JSON.parse(readFileSync(jsonOutPath, "utf8")) as {
+        entries: LedgerEntry[];
+      };
+      assert.equal(savedJson.entries.every((e) => e.product === "opc-alpha"), true);
+
+      // 3. CSV export with product filter + formula-injection neutralization (=CMD(...) and +HYPERLINK(...))
+      const csvAlphaRes = await runSilent([
+        "export-ledger",
+        "--db",
+        ledgerDb,
+        "--format",
+        "csv",
+        "--product",
+        "opc-alpha",
+      ]);
+      assert.equal(csvAlphaRes.code, 0);
+      const alphaLines = csvAlphaRes.out.trimEnd().split("\n");
+      assert.equal(alphaLines.length, 5); // header + 4 rows
+      assert.equal(
+        alphaLines[0],
+        "timestamp,entry_type,id,product,currency,amount_minor,fee_minor,category_or_provider,reference",
+      );
+      assert.equal(
+        alphaLines[1],
+        "2026-07-01T09:00:00.000Z,order,ord_alpha_01,opc-alpha,USD,4900,295,lemonsqueezy,https://example.com/receipts/ord_alpha_01",
+      );
+      assert.equal(
+        alphaLines[3],
+        `2026-07-02T10:00:00.000Z,cost,cost_infra_01,opc-alpha,USD,1200,0,infra,"fly.io, prod"`,
+      );
+      assert.equal(
+        alphaLines[4],
+        "2026-07-03T12:00:00.000Z,cost,cost_llm_01,opc-alpha,USD,450,0,llm_tokens,'=CMD(' /C calc'!A0)",
+      );
+
+      const csvBetaOutRes = await runSilent([
+        "export-ledger",
+        "--db",
+        ledgerDb,
+        "--format",
+        "csv",
+        "--product",
+        "opc-beta",
+        "--out",
+        csvOutPath,
+      ]);
+      assert.equal(csvBetaOutRes.code, 0);
+      const betaCsvLines = readFileSync(csvOutPath, "utf8").trimEnd().split("\n");
+      assert.equal(betaCsvLines.length, 2);
+      assert.equal(
+        betaCsvLines[1],
+        `2026-07-02T15:30:00.000Z,order,ord_beta_01,opc-beta,USD,9900,0,paddle,"'+HYPERLINK(""http://evil.example"",""open"")"`,
+      );
+
+      // 4. Rejects unsupported format
+      await assert.rejects(
+        () => runSilent(["export-ledger", "--db", ledgerDb, "--format", "xml"]),
+        /export-ledger --format must be "json" or "csv"/,
+      );
+    } finally {
       rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
     }
   });

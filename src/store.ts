@@ -45,6 +45,82 @@ export const TRACE_COLUMNS = [
 
 export type TraceColumn = (typeof TRACE_COLUMNS)[number];
 
+export const LEDGER_COLUMNS = [
+  "timestamp",
+  "entry_type",
+  "id",
+  "product",
+  "currency",
+  "amount_minor",
+  "fee_minor",
+  "category_or_provider",
+  "reference",
+] as const;
+
+export type LedgerColumn = (typeof LEDGER_COLUMNS)[number];
+
+export type LedgerEntryType = "order" | "cost";
+
+export interface LedgerEntry {
+  timestamp: string;
+  entry_type: LedgerEntryType;
+  id: string;
+  product: string;
+  currency: string;
+  amount_minor: number;
+  fee_minor: number;
+  category_or_provider: string;
+  reference: string;
+}
+
+const FORMULA_INJECTION_TRIGGER_RE = /^[=+\-@\t\r]/;
+const CSV_SPECIAL_CHARS_RE = /[",\r\n]/;
+
+/**
+ * Formats a single CSV cell according to RFC-4180 while neutralizing spreadsheet
+ * formula injection (prefixing leading `=`, `+`, `-`, `@`, `\t`, `\r` in string cells with `'`).
+ */
+export function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  const safe = FORMULA_INJECTION_TRIGGER_RE.test(value) ? `'${value}` : value;
+  if (CSV_SPECIAL_CHARS_RE.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+/**
+ * Pure helper that formats financial ledger entries as RFC-4180 CSV with
+ * spreadsheet formula-injection neutralization on string cells.
+ */
+export function formatLedgerCsv(entries: readonly LedgerEntry[]): string {
+  const lines: string[] = [LEDGER_COLUMNS.join(",")];
+  for (const entry of entries) {
+    lines.push(
+      [
+        escapeCsvCell(entry.timestamp),
+        escapeCsvCell(entry.entry_type),
+        escapeCsvCell(entry.id),
+        escapeCsvCell(entry.product),
+        escapeCsvCell(entry.currency),
+        escapeCsvCell(entry.amount_minor),
+        escapeCsvCell(entry.fee_minor),
+        escapeCsvCell(entry.category_or_provider),
+        escapeCsvCell(entry.reference),
+      ].join(","),
+    );
+  }
+  return lines.join("\n");
+}
+
 export interface TraceRecord {
   event_id: string;
   trace_id: string;
@@ -1506,5 +1582,79 @@ export class CommerceStore {
 
     traces.sort((a, b) => a.timestamp_ms - b.timestamp_ms);
     return traces;
+  }
+
+  /**
+   * Combines recorded orders (credit/revenue) and FinOps cost entries (debit/COGS)
+   * sorted chronologically with `LEDGER_COLUMNS`.
+   */
+  public exportLedger(product?: string): LedgerEntry[] {
+    const cleanProduct = product?.trim();
+    const orders = this.listOrders(cleanProduct);
+    const costs = this.listCosts(cleanProduct);
+
+    const normalizeTimestamp = (raw: string): { timestamp: string; epochMs: number } => {
+      const parsed = Date.parse(raw);
+      if (!Number.isNaN(parsed)) {
+        return { timestamp: new Date(parsed).toISOString(), epochMs: parsed };
+      }
+      return { timestamp: raw, epochMs: Number.POSITIVE_INFINITY };
+    };
+
+    const decorated: Array<{ entry: LedgerEntry; epochMs: number; seq: number }> = [];
+    let seq = 0;
+
+    for (const order of orders) {
+      const { timestamp, epochMs } = normalizeTimestamp(order.at);
+      decorated.push({
+        epochMs,
+        seq: seq++,
+        entry: {
+          timestamp,
+          entry_type: "order",
+          id: order.orderId,
+          product: order.product,
+          currency: order.currency,
+          amount_minor: order.grossMinor,
+          fee_minor: order.feeMinor,
+          category_or_provider: order.provider,
+          reference: order.reference,
+        },
+      });
+    }
+
+    for (const cost of costs) {
+      const { timestamp, epochMs } = normalizeTimestamp(cost.at);
+      decorated.push({
+        epochMs,
+        seq: seq++,
+        entry: {
+          timestamp,
+          entry_type: "cost",
+          id: cost.costId,
+          product: cost.product,
+          currency: cost.currency,
+          amount_minor: cost.amountMinor,
+          fee_minor: 0,
+          category_or_provider: cost.category,
+          reference: cost.reference,
+        },
+      });
+    }
+
+    decorated.sort((a, b) => {
+      if (a.epochMs !== b.epochMs) {
+        return a.epochMs - b.epochMs;
+      }
+      if (a.entry.timestamp !== b.entry.timestamp) {
+        return a.entry.timestamp.localeCompare(b.entry.timestamp);
+      }
+      if (a.entry.entry_type !== b.entry.entry_type) {
+        return a.entry.entry_type === "order" ? -1 : 1;
+      }
+      return a.seq - b.seq;
+    });
+
+    return decorated.map((d) => d.entry);
   }
 }

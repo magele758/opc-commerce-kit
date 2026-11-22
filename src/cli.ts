@@ -7,7 +7,13 @@ import { parseArgs } from "node:util";
 import { syncOrderToOpcOs, syncTracesToDataAnalysis } from "./bridge.ts";
 import { generateLicenseKeyPair, signLicense, verifyLicenseOffline } from "./license.ts";
 import { createCommerceServer, DEFAULT_HOST, DEFAULT_PORT } from "./server.ts";
-import { CommerceStore, TRACE_COLUMNS, type CostCategory } from "./store.ts";
+import {
+  CommerceStore,
+  LEDGER_COLUMNS,
+  TRACE_COLUMNS,
+  formatLedgerCsv,
+  type CostCategory,
+} from "./store.ts";
 
 const HELP_TEXT = `opc-commerce-kit v0.1.0 — Commercial Monetization, Ed25519 Licensing & FinOps Engine
 
@@ -22,6 +28,7 @@ Commands:
   order           Record an order, issue license, and optionally sync to opc-os
   cost            Record a FinOps unit economics cost (llm_tokens, infra, etc.)
   summary         Print revenue, COGS, net margin, license & active seat summary
+  export-ledger   Export chronological orders & FinOps COGS ledger (--format csv|json)
   export-traces   Export 17-column trace records for data_analysis
   sync            Sync orders to opc-os and/or traces to data_analysis
 
@@ -59,6 +66,7 @@ export async function runCli(
       "allow-unsigned-generic": { type: "boolean" },
       "out-dir": { type: "string" },
       out: { type: "string" },
+      format: { type: "string" },
       product: { type: "string" },
       plan: { type: "string" },
       customer: { type: "string" },
@@ -339,6 +347,47 @@ export async function runCli(
       try {
         const result = store.summary(product);
         writeOut(`${JSON.stringify(result, null, 2)}\n`);
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "export-ledger": {
+      const product =
+        typeof values.product === "string" && values.product.trim()
+          ? values.product.trim()
+          : undefined;
+      const format =
+        typeof values.format === "string" && values.format.trim()
+          ? values.format.trim().toLowerCase()
+          : "json";
+      if (format !== "json" && format !== "csv") {
+        throw new Error(`export-ledger --format must be "json" or "csv" (received "${format}")`);
+      }
+
+      const store = new CommerceStore({ dbPath });
+      try {
+        const entries = store.exportLedger(product);
+        const output =
+          format === "csv"
+            ? formatLedgerCsv(entries)
+            : JSON.stringify(
+                { columns: LEDGER_COLUMNS, count: entries.length, entries },
+                null,
+                2,
+              );
+
+        if (typeof values.out === "string" && values.out.trim()) {
+          const outPath = resolve(values.out.trim());
+          mkdirSync(resolve(outPath, ".."), { recursive: true });
+          writeFileSync(outPath, `${output}\n`, "utf8");
+          writeOut(
+            `${JSON.stringify({ ok: true, format, out: outPath, count: entries.length })}\n`,
+          );
+        } else {
+          writeOut(`${output}\n`);
+        }
       } finally {
         store.close();
       }
