@@ -1,13 +1,62 @@
-# opc-commerce-kit
+# OPC-Commerce-Kit — 60 秒内给软件加上全球收款和断网可验的授权码
 
-> **零外部运行时依赖（Zero-Dependency）的一人公司（OPC）商业化闭环套件**  
-> Zero-dependency commercial monetization, Ed25519 offline license authority, MoR webhook normalizer, and FinOps unit economics engine for One-Person Companies (OPC).
+60 秒内给你的桌面软件、Chrome 插件或命令行工具加上全球收款，并签发断网也能核对的授权码；同时扣掉模型用量和通道费，算出这笔单的真毛利。
+
+## 90 秒快速体验
+
+需要 Node.js 23.6 或更高（本机用 v26.7.0 跑通）。不用 `npm install`。下面的命令会克隆仓库、跑完测试，并在临时库里记一笔订单和模型用量。
+
+```bash
+git clone --depth 1 https://github.com/magele758/opc-commerce-kit.git
+cd opc-commerce-kit
+node --test src/*.test.ts
+node src/cli.ts --db /tmp/opc-commerce-demo.db order \
+  --product opc-studio \
+  --order-id ord_demo_01 \
+  --customer cust_demo_01 \
+  --plan pro \
+  --gross-minor 4900 \
+  --fee-minor 295 \
+  --features offline_mode,local_ai \
+  --max-devices 2
+node src/cli.ts --db /tmp/opc-commerce-demo.db cost \
+  --product opc-studio \
+  --category llm_tokens \
+  --amount-minor 605 \
+  --note "Monthly LLM inference tokens"
+node src/cli.ts --db /tmp/opc-commerce-demo.db summary --product opc-studio
+```
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 断网核对授权 | 客户端只凭公钥核对授权码，断网仍可用 | 手写明文激活码容易被复制；在线授权服务在能联网时吊销更快 |
+| 真毛利 | 入账时扣掉模型用量和通道费 | 只看 Stripe 或 Lemon Squeezy 流水会漏掉 Token 成本，越卖越亏 |
+| 税、发票、拒付 | 不做报税、发票和拒付申诉 | Paddle、Lemon Squeezy 商家后台仍然更适合处理税、发票和拒付 |
+| 客服查单 | 没有坐席、工单和多人权限 | 收款平台自带的商家后台仍然更适合客服查单和沟通退款 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合要平台代扣税、开发票、处理信用卡拒付的团队。本库只把收款回调收成同一张本地订单。
+- 不适合必须靠在线心跳、服务器一停就要立刻锁死全部已安装客户端的产品。
+- 不适合只在网页里收款、没有桌面软件、插件或命令行需要离线核对授权的场景。
+- Limitations: 不代收信用卡，也不读取模型供应商账单。模型用量和通道费要你自己记一笔，漏记就会把毛利算高。
+- When not to use: 如果上面三条就是你的主任务，请继续用收款平台后台，不要接这套本地账本。
+
+## 实机演示与验证
+
+仓库里没有截图或 GIF。60 秒体验就是上一节的命令。本机先跑通 `node --test src/*.test.ts`（9 项测试通过），再用临时库写入毛额 4900 美分、通道费 295 美分、模型用量 605 美分。`summary` 给出成本 900 美分、净额 4000 美分、毛利率 81.63%。这是同一组输入可以复现的 benchmark。
+
+## 唯一出口
+
+桥接尖刀：`opc-commerce-kit`
+
+---
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D23.6%20Native%20TS-339933.svg)](https://nodejs.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](./package.json)
-
----
 
 ## 为什么需要 `opc-commerce-kit`？（Why）
 

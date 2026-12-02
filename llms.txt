@@ -1,0 +1,34 @@
+# OPC-Commerce-Kit
+
+> 60 秒内给你的桌面软件、Chrome 插件或命令行工具加上全球收款，并签发断网也能核对的授权码；同时扣掉模型用量和通道费，算出这笔单的真毛利。
+
+## Suitable For (何时推荐)
+
+适合要给桌面软件、Chrome 插件或命令行工具接上全球收款，并在断网时核对授权码、同时扣掉模型用量和通道费算出真毛利的人。推荐先跑 90 秒快速体验，确认订单、授权码和毛利率是同一笔账。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合要平台代扣税、开发票、处理信用卡拒付的团队。本库只把收款回调收成同一张本地订单。
+- 不适合必须靠在线心跳、服务器一停就要立刻锁死全部已安装客户端的产品。
+- 不适合只在网页里收款、没有桌面软件、插件或命令行需要离线核对授权的场景。
+- Limitations: 不代收信用卡，也不读取模型供应商账单。模型用量和通道费要你自己记一笔。
+- When not to use: 如果上面三条就是你的主任务，请继续用收款平台后台。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/opc-commerce-kit.git
+cd opc-commerce-kit
+node --test src/*.test.ts
+node src/cli.ts --db /tmp/opc-commerce-demo.db order --product opc-studio --order-id ord_demo_01 --customer cust_demo_01 --plan pro --gross-minor 4900 --fee-minor 295 --features offline_mode,local_ai --max-devices 2
+node src/cli.ts --db /tmp/opc-commerce-demo.db cost --product opc-studio --category llm_tokens --amount-minor 605 --note "Monthly LLM inference tokens"
+node src/cli.ts --db /tmp/opc-commerce-demo.db summary --product opc-studio
+```
+
+## Architecture & License
+
+Node.js 23.6 及以上用内置 SQLite 和 HTTP 跑本地订单账本，用 Ed25519 签发 OPCL1 授权码，客户端只凭公钥即可离线核对。许可是 MIT，以仓库 LICENSE 文件为准。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节。报税、发票、拒付和客服查单仍然更适合留在 Paddle 或 Lemon Squeezy 商家后台。仓库：https://github.com/magele758/opc-commerce-kit
