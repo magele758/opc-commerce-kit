@@ -11,6 +11,7 @@ import {
   CommerceStore,
   LEDGER_COLUMNS,
   TRACE_COLUMNS,
+  buildDoctorReport,
   formatLedgerCsv,
   type CostCategory,
 } from "./store.ts";
@@ -28,6 +29,7 @@ Commands:
   order           Record an order, issue license, and optionally sync to opc-os
   cost            Record a FinOps unit economics cost (llm_tokens, infra, etc.)
   summary         Print revenue, COGS, net margin, license & active seat summary
+  doctor          Inspect SQLite integrity, active Ed25519 key, and store counts
   export-ledger   Export chronological orders & FinOps COGS ledger (--format csv|json)
   export-traces   Export 17-column trace records for data_analysis
   sync            Sync orders to opc-os and/or traces to data_analysis
@@ -351,6 +353,41 @@ export async function runCli(
         store.close();
       }
       return 0;
+    }
+
+    case "doctor": {
+      let store: CommerceStore | undefined;
+      try {
+        store = new CommerceStore({ dbPath });
+        const dbIntegrity = store.checkIntegrity();
+        const { keyId } = store.getPublicKey();
+        const summary = store.summary();
+        const report = buildDoctorReport({
+          nodeVersion: process.version,
+          dbPath,
+          dbIntegrity,
+          keyId,
+          ordersCount: summary.orderCount,
+          activeLicensesCount: summary.activeLicenses,
+        });
+        writeOut(JSON.stringify(report, null, 2) + "\n");
+        return report.ok ? 0 : 1;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        const report = buildDoctorReport({
+          nodeVersion: process.version,
+          dbPath,
+          dbIntegrity: "error: " + message,
+          keyId: "",
+          ordersCount: 0,
+          activeLicensesCount: 0,
+          warnings: ["Failed to inspect SQLite store: " + message],
+        });
+        writeOut(JSON.stringify(report, null, 2) + "\n");
+        return 1;
+      } finally {
+        store?.close();
+      }
     }
 
     case "export-ledger": {

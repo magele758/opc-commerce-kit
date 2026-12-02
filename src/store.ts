@@ -333,6 +333,86 @@ export interface CommerceSummary {
   activeDevices: number;
 }
 
+export interface DoctorReportInput {
+  nodeVersion: string;
+  dbPath: string;
+  dbIntegrity: string;
+  keyId: string;
+  ordersCount: number;
+  activeLicensesCount: number;
+  warnings?: readonly string[];
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  command: "doctor";
+  nodeVersion: string;
+  dbPath: string;
+  dbIntegrity: string;
+  keyId: string;
+  ordersCount: number;
+  activeLicensesCount: number;
+  warnings: string[];
+}
+
+/**
+ * Pure helper that assembles a deterministic CLI doctor diagnostics report.
+ * Normalizes SQLite integrity, validates the Ed25519 key id, and collects
+ * ordered, de-duplicated warnings.
+ */
+export function buildDoctorReport(input: DoctorReportInput): DoctorReport {
+  const trimmedIntegrity = input.dbIntegrity.trim();
+  const dbIntegrity =
+    trimmedIntegrity.length === 0
+      ? "unknown"
+      : trimmedIntegrity.toLowerCase() === "ok"
+        ? "ok"
+        : trimmedIntegrity;
+  const integrityOk = dbIntegrity === "ok";
+  const keyIdValid = /^[0-9a-f]{12}$/.test(input.keyId);
+
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const addWarning = (warning: string): void => {
+    const trimmed = warning.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    warnings.push(trimmed);
+  };
+
+  if (input.warnings) {
+    for (const warning of input.warnings) {
+      addWarning(warning);
+    }
+  }
+  if (!integrityOk) {
+    addWarning(`SQLite integrity_check failed: ${dbIntegrity}`);
+  }
+  if (integrityOk && !keyIdValid) {
+    addWarning(`Unexpected Ed25519 keyId format: ${input.keyId || "(empty)"}`);
+  }
+  const nodeMatch = /^v?(\d+)\.(\d+)/.exec(input.nodeVersion);
+  if (nodeMatch) {
+    const major = Number(nodeMatch[1]);
+    const minor = Number(nodeMatch[2]);
+    if (major < 23 || (major === 23 && minor < 6)) {
+      addWarning(`Node.js >=23.6.0 is required (detected ${input.nodeVersion})`);
+    }
+  }
+
+  return {
+    ok: integrityOk && keyIdValid,
+    command: "doctor",
+    nodeVersion: input.nodeVersion,
+    dbPath: input.dbPath,
+    dbIntegrity,
+    keyId: input.keyId,
+    ordersCount: input.ordersCount,
+    activeLicensesCount: input.activeLicensesCount,
+    warnings,
+  };
+}
+
 export interface CommerceStoreOptions {
   dbPath?: string;
   keyPair?: LicenseKeyPair;
@@ -530,6 +610,29 @@ export class CommerceStore {
       keyId: this.keyPair.keyId,
       publicKeyPem: this.keyPair.publicKeyPem,
     };
+  }
+
+  /**
+   * Runs SQLite `PRAGMA integrity_check` and returns `"ok"` when healthy
+   * or a diagnostic string when integrity fails.
+   */
+  public checkIntegrity(): string {
+    const rows = this.db.prepare("PRAGMA integrity_check").all() as Array<Record<string, unknown>>;
+    if (rows.length === 0) {
+      return "empty_integrity_check_result";
+    }
+    const messages = rows
+      .map((row) => {
+        const raw = "integrity_check" in row ? row.integrity_check : Object.values(row)[0];
+        if (typeof raw === "string") return raw.trim();
+        if (raw === undefined || raw === null) return "";
+        return String(raw).trim();
+      })
+      .filter((message) => message.length > 0);
+    if (messages.length === 1 && messages[0].toLowerCase() === "ok") {
+      return "ok";
+    }
+    return messages.join("; ") || "unknown_integrity_error";
   }
 
   public close(): void {

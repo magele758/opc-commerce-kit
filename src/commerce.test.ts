@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
   CommerceStore,
   LEDGER_COLUMNS,
   TRACE_COLUMNS,
+  buildDoctorReport,
   computeWebhookSignature,
   createCommerceServer,
   deriveKeyId,
@@ -20,6 +21,7 @@ import {
   signLicense,
   verifyLicenseOffline,
   verifyWebhookSignature,
+  type DoctorReport,
   type LedgerEntry,
   type LicensePayload,
 } from "./index.ts";
@@ -1213,5 +1215,255 @@ describe("Financial Ledger Export (JSON & CSV + Spreadsheet Formula-Injection De
     } finally {
       rmSync(LOCAL_TMP_ROOT, { recursive: true, force: true });
     }
+  });
+});
+
+describe("CLI doctor diagnostics", () => {
+  const runSilent = async (args: string[]): Promise<{ code: number; out: string }> => {
+    let buf = "";
+    const code = await runCli(args, {
+      stdout: (chunk) => {
+        buf += chunk;
+      },
+    });
+    return { code, out: buf };
+  };
+
+  it("lists doctor in --help and reports a healthy empty store", async () => {
+    const doctorRoot = join(LOCAL_TMP_ROOT, "doctor-fresh");
+    const tempDb = join(doctorRoot, "fresh.db");
+    rmSync(doctorRoot, { recursive: true, force: true });
+    try {
+      const helpRes = await runSilent(["--help"]);
+      assert.equal(helpRes.code, 0);
+      assert.match(helpRes.out, /doctor/);
+
+      const doctorRes = await runSilent(["doctor", "--db", tempDb]);
+      assert.equal(doctorRes.code, 0);
+      const report = JSON.parse(doctorRes.out) as DoctorReport;
+      assert.equal(report.ok, true);
+      assert.equal(report.command, "doctor");
+      assert.equal(report.nodeVersion, process.version);
+      assert.equal(report.dbPath, tempDb);
+      assert.equal(report.dbIntegrity, "ok");
+      assert.match(report.keyId, /^[0-9a-f]{12}$/);
+      assert.equal(report.ordersCount, 0);
+      assert.equal(report.activeLicensesCount, 0);
+      assert.deepEqual(report.warnings, []);
+    } finally {
+      rmSync(doctorRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("counts orders and active licenses and keeps the persisted keyId", async () => {
+    const doctorRoot = join(LOCAL_TMP_ROOT, "doctor-counts");
+    const tempDb = join(doctorRoot, "counts.db");
+    rmSync(doctorRoot, { recursive: true, force: true });
+    try {
+      const store = new CommerceStore(tempDb);
+      const { keyId } = store.getPublicKey();
+      const first = store.recordOrder({
+        product: "opc-doctor",
+        orderId: "ord_doc_1",
+        customerId: "cust_doc_1",
+        grossMinor: 1900,
+      });
+      store.recordOrder({
+        product: "opc-doctor",
+        orderId: "ord_doc_2",
+        customerId: "cust_doc_2",
+        grossMinor: 2900,
+      });
+      const revoked = store.revokeLicense({
+        licenseId: first.license.licenseId,
+        reason: "test_revoke",
+      });
+      assert.equal(revoked.ok, true);
+      store.close();
+
+      const doctorRes = await runSilent(["doctor", "--db", tempDb]);
+      assert.equal(doctorRes.code, 0);
+      const report = JSON.parse(doctorRes.out) as DoctorReport;
+      assert.equal(report.ok, true);
+      assert.equal(report.ordersCount, 2);
+      assert.equal(report.activeLicensesCount, 1);
+      assert.equal(report.keyId, keyId);
+      assert.match(report.keyId, /^[0-9a-f]{12}$/);
+    } finally {
+      rmSync(doctorRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("returns exit code 1 and a failed report for a non-SQLite database file", async () => {
+    const doctorRoot = join(LOCAL_TMP_ROOT, "doctor-corrupt");
+    const corruptDb = join(doctorRoot, "corrupt.db");
+    rmSync(doctorRoot, { recursive: true, force: true });
+    mkdirSync(doctorRoot, { recursive: true });
+    try {
+      writeFileSync(corruptDb, Buffer.from("not a sqlite database\0\xffgarbage"));
+
+      const doctorRes = await runSilent(["doctor", "--db", corruptDb]);
+      assert.equal(doctorRes.code, 1);
+      const report = JSON.parse(doctorRes.out) as DoctorReport;
+      assert.equal(report.ok, false);
+      assert.equal(report.command, "doctor");
+      assert.notEqual(report.dbIntegrity, "ok");
+      assert.ok(report.warnings.length > 0);
+    } finally {
+      rmSync(doctorRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("buildDoctorReport", () => {
+  it("accepts a healthy report and adds warnings for integrity, keyId, and old Node", () => {
+    const healthy = buildDoctorReport({
+      nodeVersion: "v23.6.0",
+      dbPath: "/tmp/commerce.db",
+      dbIntegrity: "ok",
+      keyId: "abcdef012345",
+      ordersCount: 0,
+      activeLicensesCount: 0,
+    });
+    assert.equal(healthy.ok, true);
+    assert.deepEqual(healthy.warnings, []);
+    assert.equal(healthy.command, "doctor");
+    assert.equal(healthy.dbIntegrity, "ok");
+
+    const failedIntegrity = buildDoctorReport({
+      nodeVersion: "v24.1.0",
+      dbPath: "/tmp/bad.db",
+      dbIntegrity: "database disk image is malformed",
+      keyId: "abcdef012345",
+      ordersCount: 1,
+      activeLicensesCount: 1,
+    });
+    assert.equal(failedIntegrity.ok, false);
+    assert.ok(
+      failedIntegrity.warnings.includes(
+        "SQLite integrity_check failed: database disk image is malformed",
+      ),
+    );
+
+    const invalidKeyId = buildDoctorReport({
+      nodeVersion: "v23.6.0",
+      dbPath: "/tmp/commerce.db",
+      dbIntegrity: "ok",
+      keyId: "NOTHEX",
+      ordersCount: 0,
+      activeLicensesCount: 0,
+    });
+    assert.equal(invalidKeyId.ok, false);
+    assert.ok(invalidKeyId.warnings.includes("Unexpected Ed25519 keyId format: NOTHEX"));
+
+    const oldNode = buildDoctorReport({
+      nodeVersion: "v23.5.9",
+      dbPath: "/tmp/commerce.db",
+      dbIntegrity: "ok",
+      keyId: "abcdef012345",
+      ordersCount: 0,
+      activeLicensesCount: 0,
+    });
+    assert.ok(oldNode.warnings.includes("Node.js >=23.6.0 is required (detected v23.5.9)"));
+
+    const oldMajor = buildDoctorReport({
+      nodeVersion: "v22.18.0",
+      dbPath: "/tmp/commerce.db",
+      dbIntegrity: "ok",
+      keyId: "abcdef012345",
+      ordersCount: 0,
+      activeLicensesCount: 0,
+    });
+    assert.ok(oldMajor.warnings.includes("Node.js >=23.6.0 is required (detected v22.18.0)"));
+  });
+});
+
+describe("Ed25519 offline license edge cases", () => {
+  const samplePayload = (): LicensePayload => ({
+    licenseId: "lic_edge_001",
+    product: "opc-studio",
+    plan: "pro",
+    customerId: "cust_edge_01",
+    orderId: "ord_edge_01",
+    features: ["offline_mode"],
+    maxDevices: 1,
+    issuedAt: "2026-02-01T00:00:00.000Z",
+    expiresAt: "2027-02-01T00:00:00.000Z",
+  });
+
+  it("rejects empty, whitespace, and padded tokens", () => {
+    const kp = generateLicenseKeyPair();
+    const token = signLicense(samplePayload(), kp.privateKeyPem);
+    const rejected = ["", "   ", "\t\n ", ` ${token}`, `${token}\n`, " . . "];
+    for (const candidate of rejected) {
+      const result = verifyLicenseOffline(candidate, kp.publicKeyPem);
+      assert.equal(result.valid, false, `expected rejection for ${JSON.stringify(candidate)}`);
+    }
+  });
+
+  it("rejects malformed token formats", () => {
+    const kp = generateLicenseKeyPair();
+    const malformed = [
+      "OPCL1",
+      "OPCL1.abc",
+      "OPCL1.a.b.c",
+      "OPCL1..sig",
+      "OPCL1.payload.",
+      "OPCL2.abc.def",
+    ];
+    for (const candidate of malformed) {
+      const result = verifyLicenseOffline(candidate, kp.publicKeyPem);
+      assert.equal(result.valid, false, `expected rejection for ${candidate}`);
+    }
+  });
+
+  it("rejects standard base64, non-base64url, short signatures, and non-canonical segments", () => {
+    const kp = generateLicenseKeyPair();
+    const badEncoding = [
+      "OPCL1.ab+c.AAAA",
+      "OPCL1.ab/c.AAAA",
+      "OPCL1.abc=.AAAA",
+      "OPCL1.@@@.AAAA",
+      "OPCL1.e30.AAAA",
+      "OPCL1.A.AAAA",
+    ];
+    for (const candidate of badEncoding) {
+      const result = verifyLicenseOffline(candidate, kp.publicKeyPem);
+      assert.equal(result.valid, false, `expected rejection for ${candidate}`);
+    }
+  });
+
+  it("fails closed when the public key is rotated or the PEM is invalid", () => {
+    const kpOld = generateLicenseKeyPair();
+    const kpNew = generateLicenseKeyPair();
+    assert.notEqual(kpOld.keyId, kpNew.keyId);
+
+    const tokenOld = signLicense(samplePayload(), kpOld.privateKeyPem);
+    const tokenNew = signLicense(
+      { ...samplePayload(), licenseId: "lic_edge_002" },
+      kpNew.privateKeyPem,
+    );
+    const now = "2026-06-01T00:00:00.000Z";
+
+    const oldWithOld = verifyLicenseOffline(tokenOld, kpOld.publicKeyPem, { now });
+    assert.equal(oldWithOld.valid, true);
+
+    assert.deepEqual(verifyLicenseOffline(tokenOld, kpNew.publicKeyPem, { now }), {
+      valid: false,
+      reason: "invalid_signature",
+    });
+
+    const newWithNew = verifyLicenseOffline(tokenNew, kpNew.publicKeyPem, { now });
+    assert.equal(newWithNew.valid, true);
+
+    assert.deepEqual(verifyLicenseOffline(tokenNew, kpOld.publicKeyPem, { now }), {
+      valid: false,
+      reason: "invalid_signature",
+    });
+
+    assert.deepEqual(verifyLicenseOffline(tokenOld, "not-a-pem", { now }), {
+      valid: false,
+      reason: "invalid_public_key",
+    });
   });
 });
