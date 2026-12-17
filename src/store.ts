@@ -23,6 +23,12 @@ export const COST_CATEGORIES = [
 
 export type CostCategory = (typeof COST_CATEGORIES)[number];
 
+export const COST_OUTCOMES = ["merged", "sunk", "unattributed"] as const;
+export type CostOutcome = (typeof COST_OUTCOMES)[number];
+
+export const COST_SOURCES = ["manual", "gateway_export"] as const;
+export type CostSource = (typeof COST_SOURCES)[number];
+
 export const TRACE_COLUMNS = [
   "event_id",
   "trace_id",
@@ -212,6 +218,14 @@ export interface CostRecord {
   at: string;
   reference: string;
   createdAt: string;
+  model: string | null;
+  cached_input_tokens: number | null;
+  uncached_input_tokens: number | null;
+  output_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_hit_ratio: number | null;
+  outcome: CostOutcome | null;
+  source: CostSource | null;
 }
 
 export interface RecordOrderInput {
@@ -310,6 +324,14 @@ export interface RecordCostInput {
   note?: string;
   at?: string;
   reference?: string;
+  model?: string | null;
+  cached_input_tokens?: number | null;
+  uncached_input_tokens?: number | null;
+  output_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cache_hit_ratio?: number | null;
+  outcome?: CostOutcome | string | null;
+  source?: CostSource | string | null;
 }
 
 export interface CurrencySummary {
@@ -320,6 +342,9 @@ export interface CurrencySummary {
   costByCategory: Record<string, number>;
   netMinor: number;
   grossMarginPct: number | null;
+  uncached_input_share?: number;
+  cache_hit_below_70?: boolean;
+  sunk_minor?: number;
 }
 
 export interface CommerceSummary {
@@ -331,6 +356,9 @@ export interface CommerceSummary {
   activeLicenses: number;
   revokedLicenses: number;
   activeDevices: number;
+  uncached_input_share?: number;
+  cache_hit_below_70?: boolean;
+  sunk_minor?: number;
 }
 
 export interface DoctorReportInput {
@@ -341,6 +369,11 @@ export interface DoctorReportInput {
   ordersCount: number;
   activeLicensesCount: number;
   warnings?: readonly string[];
+  nodeEnv?: string;
+  allowUnsignedGeneric?: string | boolean;
+  aiProduct?: string | readonly string[] | null;
+  aiProducts?: readonly string[] | string | null;
+  llmTokensMinorByProduct?: Readonly<Record<string, number>>;
 }
 
 export interface DoctorReport {
@@ -353,6 +386,28 @@ export interface DoctorReport {
   ordersCount: number;
   activeLicensesCount: number;
   warnings: string[];
+}
+
+export function listDoctorAiProducts(
+  aiProduct?: string | readonly string[] | null,
+  aiProducts?: readonly string[] | string | null,
+): string[] {
+  const found: string[] = [];
+  const push = (value: string | readonly string[] | null | undefined): void => {
+    if (value == null) return;
+    const list = typeof value === "string" ? [value] : value;
+    for (const item of list) {
+      for (const part of String(item).split(",")) {
+        const trimmed = part.trim();
+        if (trimmed.length > 0 && !found.includes(trimmed)) {
+          found.push(trimmed);
+        }
+      }
+    }
+  };
+  push(aiProduct);
+  push(aiProducts);
+  return found;
 }
 
 /**
@@ -400,8 +455,27 @@ export function buildDoctorReport(input: DoctorReportInput): DoctorReport {
     }
   }
 
+  const productionUnsigned =
+    input.nodeEnv === "production" &&
+    (input.allowUnsignedGeneric === true || input.allowUnsignedGeneric === "1");
+  if (productionUnsigned) {
+    addWarning("ALLOW_UNSIGNED_GENERIC=1 is not allowed when NODE_ENV=production");
+  }
+
+  const aiProducts = listDoctorAiProducts(input.aiProduct, input.aiProducts);
+  let missingModelUsage = false;
+  if (aiProducts.length > 0) {
+    const totals = input.llmTokensMinorByProduct ?? {};
+    for (const product of aiProducts) {
+      if ((totals[product] ?? 0) <= 0) {
+        missingModelUsage = true;
+        addWarning(`毛利未扣模型用量: ${product}`);
+      }
+    }
+  }
+
   return {
-    ok: integrityOk && keyIdValid,
+    ok: integrityOk && keyIdValid && !productionUnsigned && !missingModelUsage,
     command: "doctor",
     nodeVersion: input.nodeVersion,
     dbPath: input.dbPath,
@@ -441,14 +515,101 @@ function ensureNonNegativeInt(value: unknown, fieldName: string): number {
   return num;
 }
 
+function ensureOptionalNonNegativeInt(value: unknown, fieldName: string): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  return ensureNonNegativeInt(value, fieldName);
+}
+
+function ensureOptionalText(value: unknown, fieldName: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a string`);
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function ensureOptionalRatio(value: unknown, fieldName: string): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  const num = typeof value === "string" ? Number(value) : value;
+  if (typeof num !== "number" || !Number.isFinite(num) || num < 0 || num > 1) {
+    throw new Error(`${fieldName} must be a number between 0 and 1`);
+  }
+  return num;
+}
+
+function ensureOptionalEnum<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  fieldName: string,
+): T | null {
+  if (value === undefined || value === null || value === "") return null;
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!(allowed as readonly string[]).includes(text)) {
+    throw new Error(`${fieldName} must be one of: ${allowed.join(" | ")}`);
+  }
+  return text as T;
+}
+
+function nullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function nullableString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return text.length > 0 ? text : null;
+}
+
+function asCostOutcome(value: unknown): CostOutcome | null {
+  if (value === "merged" || value === "sunk" || value === "unattributed") return value;
+  return null;
+}
+
+function asCostSource(value: unknown): CostSource | null {
+  if (value === "manual" || value === "gateway_export") return value;
+  return null;
+}
+
+function usageEnvelope(
+  llmRows: number,
+  cachedTokens: number,
+  uncachedTokens: number,
+  sawTokenCounts: boolean,
+  ratioBelow: boolean,
+  sunkMinor: number,
+): {
+  uncached_input_share?: number;
+  cache_hit_below_70?: boolean;
+  sunk_minor?: number;
+} {
+  if (llmRows <= 0) return {};
+  const total = cachedTokens + uncachedTokens;
+  if (sawTokenCounts && total > 0) {
+    return {
+      uncached_input_share: uncachedTokens / total,
+      cache_hit_below_70: cachedTokens / total < 0.7,
+      sunk_minor: sunkMinor,
+    };
+  }
+  return {
+    cache_hit_below_70: ratioBelow,
+    sunk_minor: sunkMinor,
+  };
+}
+
 export class CommerceStore {
   private readonly db: DatabaseSync;
   private readonly keyPair: LicenseKeyPair;
+  private readonly dbFilePath: string;
 
   constructor(optionsOrPath?: string | CommerceStoreOptions) {
     const opts: CommerceStoreOptions =
       typeof optionsOrPath === "string" ? { dbPath: optionsOrPath } : (optionsOrPath ?? {});
     const rawPath = opts.dbPath ?? ":memory:";
+    this.dbFilePath = rawPath;
 
     if (rawPath !== ":memory:") {
       const resolved = resolve(rawPath);
@@ -547,7 +708,23 @@ export class CommerceStore {
         note TEXT NOT NULL,
         at TEXT NOT NULL,
         reference TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        model TEXT,
+        cached_input_tokens INTEGER,
+        uncached_input_tokens INTEGER,
+        output_tokens INTEGER,
+        reasoning_tokens INTEGER,
+        cache_hit_ratio REAL,
+        outcome TEXT,
+        source TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS commerce_webhook_events (
+        provider TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        body_sha256 TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        PRIMARY KEY (provider, event_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_orders_product ON commerce_orders (product, at);
@@ -556,6 +733,27 @@ export class CommerceStore {
       CREATE INDEX IF NOT EXISTS idx_activations_license ON commerce_activations (license_id, active);
       CREATE INDEX IF NOT EXISTS idx_costs_product ON commerce_costs (product, category);
     `);
+    this.ensureUsageColumns();
+  }
+
+  private ensureUsageColumns(): void {
+    const rows = this.db.prepare(`PRAGMA table_info(commerce_costs)`).all() as Array<{ name: string }>;
+    const names = new Set(rows.map((row) => row.name));
+    const columns: Array<[string, string]> = [
+      ["model", "TEXT"],
+      ["cached_input_tokens", "INTEGER"],
+      ["uncached_input_tokens", "INTEGER"],
+      ["output_tokens", "INTEGER"],
+      ["reasoning_tokens", "INTEGER"],
+      ["cache_hit_ratio", "REAL"],
+      ["outcome", "TEXT"],
+      ["source", "TEXT"],
+    ];
+    for (const [name, ddl] of columns) {
+      if (!names.has(name)) {
+        this.db.exec(`ALTER TABLE commerce_costs ADD COLUMN ${name} ${ddl}`);
+      }
+    }
   }
 
   private initOrLoadKeyPair(provided?: LicenseKeyPair): LicenseKeyPair {
@@ -724,6 +922,14 @@ export class CommerceStore {
       at: String(row.at),
       reference: String(row.reference),
       createdAt: String(row.created_at),
+      model: nullableString(row.model),
+      cached_input_tokens: nullableNumber(row.cached_input_tokens),
+      uncached_input_tokens: nullableNumber(row.uncached_input_tokens),
+      output_tokens: nullableNumber(row.output_tokens),
+      reasoning_tokens: nullableNumber(row.reasoning_tokens),
+      cache_hit_ratio: nullableNumber(row.cache_hit_ratio),
+      outcome: asCostOutcome(row.outcome),
+      source: asCostSource(row.source),
     };
   }
 
@@ -1314,6 +1520,23 @@ export class CommerceStore {
     const note = input.note?.trim() || "";
     const at = input.at?.trim() || new Date().toISOString();
     const reference = input.reference?.trim() || `cost:${category}:${costId}`;
+    const model = ensureOptionalText(input.model, "model");
+    const cachedInputTokens = ensureOptionalNonNegativeInt(
+      input.cached_input_tokens,
+      "cached_input_tokens",
+    );
+    const uncachedInputTokens = ensureOptionalNonNegativeInt(
+      input.uncached_input_tokens,
+      "uncached_input_tokens",
+    );
+    const outputTokens = ensureOptionalNonNegativeInt(input.output_tokens, "output_tokens");
+    const reasoningTokens = ensureOptionalNonNegativeInt(
+      input.reasoning_tokens,
+      "reasoning_tokens",
+    );
+    const cacheHitRatio = ensureOptionalRatio(input.cache_hit_ratio, "cache_hit_ratio");
+    const outcome = ensureOptionalEnum(input.outcome, COST_OUTCOMES, "outcome");
+    const source = ensureOptionalEnum(input.source, COST_SOURCES, "source");
 
     return this.withTransaction(() => {
       const existing = this.db
@@ -1328,16 +1551,117 @@ export class CommerceStore {
       this.db
         .prepare(
           `INSERT INTO commerce_costs (
-             cost_id, product, category, currency, amount_minor, note, at, reference, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             cost_id, product, category, currency, amount_minor, note, at, reference, created_at,
+             model, cached_input_tokens, uncached_input_tokens, output_tokens, reasoning_tokens,
+             cache_hit_ratio, outcome, source
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(costId, product, category, currency, amountMinor, note, at, reference, nowIso);
+        .run(
+          costId,
+          product,
+          category,
+          currency,
+          amountMinor,
+          note,
+          at,
+          reference,
+          nowIso,
+          model,
+          cachedInputTokens,
+          uncachedInputTokens,
+          outputTokens,
+          reasoningTokens,
+          cacheHitRatio,
+          outcome,
+          source,
+        );
 
       const row = this.db
         .prepare(`SELECT * FROM commerce_costs WHERE cost_id = ?`)
         .get(costId) as Record<string, unknown>;
 
       return { cost: this.mapCostRow(row), created: true };
+    });
+  }
+
+  public llmTokensMinor(product: string): number {
+    const clean = product.trim();
+    if (!clean) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_minor), 0) AS total
+         FROM commerce_costs
+         WHERE product = ? AND category = 'llm_tokens'`,
+      )
+      .get(clean) as { total: number } | undefined;
+    return row ? Number(row.total) : 0;
+  }
+
+  public claimWebhookEvent(input: {
+    provider: string;
+    eventId: string;
+    bodySha256: string;
+  }): "new" | "duplicate" | "conflict" {
+    const provider = input.provider.trim().toLowerCase();
+    const eventId = input.eventId.trim();
+    const bodySha256 = input.bodySha256.trim().toLowerCase();
+    if (!provider || !eventId) {
+      throw new Error("provider and eventId are required");
+    }
+    if (!/^[0-9a-f]{64}$/.test(bodySha256)) {
+      throw new Error("bodySha256 must be a hex sha256 digest");
+    }
+    return this.withTransaction(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT body_sha256 FROM commerce_webhook_events WHERE provider = ? AND event_id = ?`,
+        )
+        .get(provider, eventId) as { body_sha256: string } | undefined;
+      if (existing) {
+        return existing.body_sha256 === bodySha256 ? "duplicate" : "conflict";
+      }
+      this.db
+        .prepare(
+          `INSERT INTO commerce_webhook_events (provider, event_id, body_sha256, received_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(provider, eventId, bodySha256, new Date().toISOString());
+      return "new";
+    });
+  }
+
+  public releaseWebhookEvent(provider: string, eventId: string): void {
+    this.db
+      .prepare(`DELETE FROM commerce_webhook_events WHERE provider = ? AND event_id = ?`)
+      .run(provider.trim().toLowerCase(), eventId.trim());
+  }
+
+  public buildDoctor(input?: {
+    nodeVersion?: string;
+    dbPath?: string;
+    nodeEnv?: string;
+    allowUnsignedGeneric?: string | boolean;
+    aiProduct?: string | readonly string[] | null;
+    aiProducts?: readonly string[] | string | null;
+  }): DoctorReport {
+    const opts = input ?? {};
+    const products = listDoctorAiProducts(opts.aiProduct, opts.aiProducts);
+    const llmTokensMinorByProduct: Record<string, number> = {};
+    for (const product of products) {
+      llmTokensMinorByProduct[product] = this.llmTokensMinor(product);
+    }
+    const summary = this.summary();
+    return buildDoctorReport({
+      nodeVersion: opts.nodeVersion ?? process.version,
+      dbPath: opts.dbPath ?? this.dbFilePath,
+      dbIntegrity: this.checkIntegrity(),
+      keyId: this.keyId,
+      ordersCount: summary.orderCount,
+      activeLicensesCount: summary.activeLicenses,
+      nodeEnv: opts.nodeEnv,
+      allowUnsignedGeneric: opts.allowUnsignedGeneric,
+      aiProducts: products,
+      llmTokensMinorByProduct,
     });
   }
 
@@ -1420,6 +1744,12 @@ export class CommerceStore {
         refundMinor: number;
         costMinor: number;
         costByCategory: Record<string, number>;
+        llmRows: number;
+        cachedTokens: number;
+        uncachedTokens: number;
+        sawTokenCounts: boolean;
+        ratioBelow: boolean;
+        sunkMinor: number;
       }
     >();
 
@@ -1437,11 +1767,24 @@ export class CommerceStore {
             mor_fee: 0,
             other: 0,
           },
+          llmRows: 0,
+          cachedTokens: 0,
+          uncachedTokens: 0,
+          sawTokenCounts: false,
+          ratioBelow: false,
+          sunkMinor: 0,
         };
         currencyMap.set(curr, bucket);
       }
       return bucket;
     };
+
+    let llmRows = 0;
+    let cachedTokens = 0;
+    let uncachedTokens = 0;
+    let sawTokenCounts = false;
+    let ratioBelow = false;
+    let sunkMinor = 0;
 
     for (const o of orders) {
       const b = ensureCurrency(o.currency);
@@ -1457,6 +1800,28 @@ export class CommerceStore {
       const b = ensureCurrency(c.currency);
       b.costMinor += c.amountMinor;
       b.costByCategory[c.category] = (b.costByCategory[c.category] ?? 0) + c.amountMinor;
+      if (c.outcome === "sunk") {
+        b.sunkMinor += c.amountMinor;
+        sunkMinor += c.amountMinor;
+      }
+      if (c.category === "llm_tokens") {
+        b.llmRows += 1;
+        llmRows += 1;
+        const hasTokenFields = c.cached_input_tokens !== null || c.uncached_input_tokens !== null;
+        if (hasTokenFields) {
+          const cached = c.cached_input_tokens ?? 0;
+          const uncached = c.uncached_input_tokens ?? 0;
+          b.cachedTokens += cached;
+          b.uncachedTokens += uncached;
+          b.sawTokenCounts = true;
+          cachedTokens += cached;
+          uncachedTokens += uncached;
+          sawTokenCounts = true;
+        } else if (c.cache_hit_ratio !== null && c.cache_hit_ratio < 0.7) {
+          b.ratioBelow = true;
+          ratioBelow = true;
+        }
+      }
     }
 
     const currencies: CurrencySummary[] = [...currencyMap.entries()]
@@ -1476,6 +1841,14 @@ export class CommerceStore {
           costByCategory: b.costByCategory,
           netMinor,
           grossMarginPct,
+          ...usageEnvelope(
+            b.llmRows,
+            b.cachedTokens,
+            b.uncachedTokens,
+            b.sawTokenCounts,
+            b.ratioBelow,
+            b.sunkMinor,
+          ),
         };
       });
 
@@ -1517,6 +1890,7 @@ export class CommerceStore {
       activeLicenses,
       revokedLicenses,
       activeDevices: Number(activeDevicesRow.cnt),
+      ...usageEnvelope(llmRows, cachedTokens, uncachedTokens, sawTokenCounts, ratioBelow, sunkMinor),
     };
   }
 

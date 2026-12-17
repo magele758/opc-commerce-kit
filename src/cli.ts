@@ -13,8 +13,45 @@ import {
   TRACE_COLUMNS,
   buildDoctorReport,
   formatLedgerCsv,
+  listDoctorAiProducts,
   type CostCategory,
 } from "./store.ts";
+
+const CLI_FLAG_ALIASES: Record<string, string> = {
+  "--cached_input_tokens": "--cached-input-tokens",
+  "--uncached_input_tokens": "--uncached-input-tokens",
+  "--output_tokens": "--output-tokens",
+  "--reasoning_tokens": "--reasoning-tokens",
+  "--cache_hit_ratio": "--cache-hit-ratio",
+  "--ai_product": "--ai-product",
+  "--aiProduct": "--ai-product",
+  "--ai-products": "--ai-product",
+  "--ai_products": "--ai-product",
+  "--aiProducts": "--ai-product",
+};
+
+function normalizeCliArgv(argv: string[]): string[] {
+  return argv.map((arg) => {
+    const eq = arg.indexOf("=");
+    const key = eq === -1 ? arg : arg.slice(0, eq);
+    const mapped = CLI_FLAG_ALIASES[key];
+    if (!mapped) return arg;
+    return eq === -1 ? mapped : `${mapped}${arg.slice(eq)}`;
+  });
+}
+
+function optionalCliNumber(value: unknown): number | undefined {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  return Number(value);
+}
+
+function cliAiProducts(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return listDoctorAiProducts(undefined, value.map((item) => String(item)));
+  }
+  if (typeof value === "string") return listDoctorAiProducts(value);
+  return [];
+}
 
 const HELP_TEXT = `opc-commerce-kit v0.1.0 — Commercial Monetization, Ed25519 Licensing & FinOps Engine
 
@@ -27,9 +64,9 @@ Commands:
   issue           Issue a signed OPCL1 license token
   verify          Verify an OPCL1 license token (offline PEM or SQLite store)
   order           Record an order, issue license, and optionally sync to opc-os
-  cost            Record a FinOps unit economics cost (llm_tokens, infra, etc.)
+  cost            Record a FinOps cost. Optional: --model --cached-input-tokens --uncached-input-tokens --output-tokens --reasoning-tokens --cache-hit-ratio --outcome --source
   summary         Print revenue, COGS, net margin, license & active seat summary
-  doctor          Inspect SQLite integrity, active Ed25519 key, and store counts
+  doctor          Inspect SQLite integrity, active Ed25519 key, and store counts (--ai-product)
   export-ledger   Export chronological orders & FinOps COGS ledger (--format csv|json)
   export-traces   Export 17-column trace records for data_analysis
   sync            Sync orders to opc-os and/or traces to data_analysis
@@ -57,7 +94,7 @@ export async function runCli(
 ): Promise<number> {
   const writeOut = io?.stdout ?? ((chunk: string) => { process.stdout.write(chunk); });
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: normalizeCliArgv(argv),
     allowPositionals: true,
     strict: false,
     options: {
@@ -98,6 +135,15 @@ export async function runCli(
       "data-analysis-url": { type: "string" },
       "session-id": { type: "string" },
       "dataset-name": { type: "string" },
+      model: { type: "string" },
+      "cached-input-tokens": { type: "string" },
+      "uncached-input-tokens": { type: "string" },
+      "output-tokens": { type: "string" },
+      "reasoning-tokens": { type: "string" },
+      "cache-hit-ratio": { type: "string" },
+      outcome: { type: "string" },
+      source: { type: "string" },
+      "ai-product": { type: "string", multiple: true },
     },
   });
 
@@ -335,6 +381,14 @@ export async function runCli(
           currency: typeof values.currency === "string" ? values.currency : "USD",
           note: typeof values.note === "string" ? values.note : undefined,
           reference: typeof values.reference === "string" ? values.reference : undefined,
+          model: typeof values.model === "string" ? values.model : undefined,
+          cached_input_tokens: optionalCliNumber(values["cached-input-tokens"]),
+          uncached_input_tokens: optionalCliNumber(values["uncached-input-tokens"]),
+          output_tokens: optionalCliNumber(values["output-tokens"]),
+          reasoning_tokens: optionalCliNumber(values["reasoning-tokens"]),
+          cache_hit_ratio: optionalCliNumber(values["cache-hit-ratio"]),
+          outcome: typeof values.outcome === "string" ? values.outcome : undefined,
+          source: typeof values.source === "string" ? values.source : undefined,
         });
         writeOut(`${JSON.stringify(result, null, 2)}\n`);
       } finally {
@@ -356,19 +410,16 @@ export async function runCli(
     }
 
     case "doctor": {
+      const aiProducts = cliAiProducts(values["ai-product"]);
       let store: CommerceStore | undefined;
       try {
         store = new CommerceStore({ dbPath });
-        const dbIntegrity = store.checkIntegrity();
-        const { keyId } = store.getPublicKey();
-        const summary = store.summary();
-        const report = buildDoctorReport({
+        const report = store.buildDoctor({
           nodeVersion: process.version,
           dbPath,
-          dbIntegrity,
-          keyId,
-          ordersCount: summary.orderCount,
-          activeLicensesCount: summary.activeLicenses,
+          nodeEnv: process.env.NODE_ENV,
+          allowUnsignedGeneric: process.env.ALLOW_UNSIGNED_GENERIC,
+          aiProducts,
         });
         writeOut(JSON.stringify(report, null, 2) + "\n");
         return report.ok ? 0 : 1;
@@ -382,6 +433,10 @@ export async function runCli(
           ordersCount: 0,
           activeLicensesCount: 0,
           warnings: ["Failed to inspect SQLite store: " + message],
+          nodeEnv: process.env.NODE_ENV,
+          allowUnsignedGeneric: process.env.ALLOW_UNSIGNED_GENERIC,
+          aiProducts,
+          llmTokensMinorByProduct: Object.fromEntries(aiProducts.map((product) => [product, 0])),
         });
         writeOut(JSON.stringify(report, null, 2) + "\n");
         return 1;
