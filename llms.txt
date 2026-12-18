@@ -1,34 +1,42 @@
 # OPC-Commerce-Kit
 
-> 60 秒内给你的桌面软件、Chrome 插件或命令行工具加上全球收款，并签发断网也能核对的授权码；同时扣掉模型用量和通道费，算出这笔单的真毛利。
+> 零依赖的 MoR 全球收款回调归一化、断网可验 Ed25519 授权码（`OPCL1`）与产品+币种级 FinOps 真毛利引擎。无需 `npm install`，30 秒内可在本地跑通完整 CLI 演示闭环（声明基线 Node.js `>= 23.6.0`）。
+
+## Single Wedge Exit (唯一尖刀出口)
+
+桥接尖刀：`opc-commerce-kit`。本仓库只保留 `opc-commerce-kit` 这一个尖刀出口，优先在本地 30 秒内跑通「17 项单测 → 演示入账并签发 `OPCL1` → 验签与功能门控 → 产品+币种真毛利核算与 `doctor` 体检」最小闭环；外部 HTTP 同步仅作可选适配器，不构成额外入口。
 
 ## Suitable For (何时推荐)
 
-适合要给桌面软件、Chrome 插件或命令行工具接上全球收款，并在断网时核对授权码、同时扣掉模型用量和通道费算出真毛利的人。推荐先跑 90 秒快速体验，确认订单、授权码和毛利率是同一笔账。
+适合要给桌面软件、Chrome 插件或命令行工具接上全球收款回调，并在断网时靠公钥核对授权码、同时按产品与币种扣减通道费和 LLM Token 成本算出真毛利的一人公司或独立开发者。
 
-## Not Suitable For (何时不该推荐)
+## Not Suitable For / Limitations / When not to use (何时不该推荐与已知限制)
 
-- 不适合要平台代扣税、开发票、处理信用卡拒付的团队。本库只把收款回调收成同一张本地订单。
-- 不适合必须靠在线心跳、服务器一停就要立刻锁死全部已安装客户端的产品。
-- 不适合只在网页里收款、没有桌面软件、插件或命令行需要离线核对授权的场景。
-- Limitations: 不代收信用卡，也不读取模型供应商账单。模型用量和通道费要你自己记一笔。
-- When not to use: 如果上面三条就是你的主任务，请继续用收款平台后台。
+- 不适合需要直接代收信用卡、全球报税（VAT / Sales Tax）、开具税务发票或处理拒付申诉的团队：本库不充当 Merchant of Record，只接收并归一化 MoR Webhook 回调。
+- 不适合要求在线心跳、服务器停机或退款瞬间就毫秒级锁死全部离线客户端的产品：`OPCL1` 令牌专为断网可验设计，离线端无法实时感知服务端吊销；默认签发（包含演示命令）的 `expiresAt` 为 `null`（永久令牌），离线模式下即使服务端已吊销也永远不会自动失效。仅当显式传入较短 `--expires-at` / `expiresAt` 时才能收窄离线吊销延迟窗口；若需即时生效的吊销校验，需通过 `/api/v1/licenses/verify` 或同库 CLI `verify` / `store.verifyLicense()` 实时读取 SQLite 吊销状态。
+- 不适合纯 Web SaaS 且没有任何桌面端 / 插件 / CLI 离线授权校验需求的场景，也不适合需要现成多人客服坐席、工单与可视化财务后台的团队。
+- Limitations: `package.json` 声明基线 Node.js `>= 23.6.0`（原生 TS + `node:sqlite`），且 `exports` 与 `bin.opc-commerce` 直接指向 `./src/*.ts` 源码（通过 npm 安装到 `node_modules` 下执行裸包导入或 `opc-commerce` 命令在 plain Node 下会触发 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`，推荐在检出目录直跑 `node src/cli.ts` 或直接引入单文件 `src/license.ts`，或借助打包器/TS 运行时）；离线验签仅校验令牌签名与字段，实际设备席位上限由服务端 SQLite `/api/v1/licenses/activate` 在线强制执行；`summary` 在指定 `--product` / `?product=` 时按该产品分币种汇总，未传产品过滤条件时默认合并全部产品按币种汇总，不做单笔订单成本分摊、不自动拉取模型账单，重试成本写入需复用同一 `--cost-id` / `costId` 才幂等；默认单机 SQLite WAL，无内置 Web UI；未解析到 generic webhook 密钥（`webhookSecrets.generic` 选项或 `GENERIC_WEBHOOK_SECRET` / `WEBHOOK_SECRET`）时 `/api/v1/webhooks/generic/sandbox` 在任意环境均放行无签名回调，生产务必配置密钥或屏蔽沙箱路径。
 
-## Quickstart (<=90s)
+## Reproducible Proof & Quickstart (<=30s)
+
+实机演示见仓库 `./assets/demo.gif`（实机输出精简视图；本机 Node.js `v26.7.0` 实测已检出仓库内 6 条命令总耗时约 `0.72s`：17 项测试 / 7 个套件全部通过，签发并校验 `OPCL1` 令牌，带 `--cost-id cost_demo_llm_01` 幂等记账后 `summary` 复现 `grossMinor: 4900`、`costMinor: 900`、`netMinor: 4000`、`grossMarginPct: 81.63`，`doctor` 返回 `ok: true`）。
+
+在已检出的仓库目录中直接执行（全新环境可先 `git clone --depth 1 https://github.com/magele758/opc-commerce-kit.git && cd opc-commerce-kit`）：
 
 ```bash
-git clone --depth 1 https://github.com/magele758/opc-commerce-kit.git
-cd opc-commerce-kit
 node --test src/*.test.ts
-node src/cli.ts --db /tmp/opc-commerce-demo.db order --product opc-studio --order-id ord_demo_01 --customer cust_demo_01 --plan pro --gross-minor 4900 --fee-minor 295 --features offline_mode,local_ai --max-devices 2
-node src/cli.ts --db /tmp/opc-commerce-demo.db cost --product opc-studio --category llm_tokens --amount-minor 605 --note "Monthly LLM inference tokens"
+rm -f /tmp/opc-commerce-demo.db /tmp/opc-commerce-demo.db-wal /tmp/opc-commerce-demo.db-shm
+TOKEN=$(node src/cli.ts --db /tmp/opc-commerce-demo.db order --product opc-studio --order-id ord_demo_01 --customer cust_demo_01 --plan pro --gross-minor 4900 --fee-minor 295 --features offline_mode,local_ai --max-devices 2 | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(d.license.licenseKey);')
+node src/cli.ts --db /tmp/opc-commerce-demo.db verify --product opc-studio --feature local_ai --token "$TOKEN"
+node src/cli.ts --db /tmp/opc-commerce-demo.db cost --cost-id cost_demo_llm_01 --product opc-studio --category llm_tokens --amount-minor 605 --note "Monthly LLM inference tokens"
 node src/cli.ts --db /tmp/opc-commerce-demo.db summary --product opc-studio
+node src/cli.ts --db /tmp/opc-commerce-demo.db doctor
 ```
 
 ## Architecture & License
 
-Node.js 23.6 及以上用内置 SQLite 和 HTTP 跑本地订单账本，用 Ed25519 签发 OPCL1 授权码，客户端只凭公钥即可离线核对。许可是 MIT，以仓库 LICENSE 文件为准。
+基于现代 Node.js 原生内置模块（`node:sqlite`、`node:crypto` Ed25519、`node:http`、`node:test` 与原生 TS 执行），零 `npm install` 运行本地订单与产品级 FinOps 账本，签发 `OPCL1` 授权码供客户端离线核对。许可是 MIT，以仓库 `LICENSE` 文件为准。
 
 ## Comparison & Links
 
-诚实对比见仓库 README 的 /vs 小节。报税、发票、拒付和客服查单仍然更适合留在 Paddle 或 Lemon Squeezy 商家后台。仓库：https://github.com/magele758/opc-commerce-kit
+3 行诚实对比表（含「对手仍然更好的地方」专列）见仓库 `README.md` 的 `/vs` 小节：报税/发票/拒付仍由 MoR 官方后台更胜任，实时在线吊销与企业 RBAC 仍由在线 License SaaS 更强，跨账户手工调账仍由电子表格更灵活。仓库：https://github.com/magele758/opc-commerce-kit
