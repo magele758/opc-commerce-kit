@@ -18,6 +18,8 @@ export interface NormalizedOrderWebhook {
   expiresAt: string | null;
   at: string;
   reference: string;
+  /** Provider event id, Paddle `event_id`, or the normalized reference. */
+  eventId: string;
 }
 
 export interface NormalizedRefundWebhook {
@@ -32,9 +34,15 @@ export interface NormalizedRefundWebhook {
   reason: string;
   at: string;
   reference: string;
+  /** Provider event id, Paddle `event_id`, or the normalized reference. */
+  eventId: string;
 }
 
 export type NormalizedWebhookEvent = NormalizedOrderWebhook | NormalizedRefundWebhook;
+
+type WebhookDraft =
+  | Omit<NormalizedOrderWebhook, "eventId">
+  | Omit<NormalizedRefundWebhook, "eventId">;
 
 export interface VerifyWebhookOptions {
   allowUnsignedGeneric?: boolean;
@@ -281,7 +289,7 @@ function slugifyProduct(name: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function normalizeLemonSqueezy(root: JsonRecord): NormalizedWebhookEvent {
+function normalizeLemonSqueezy(root: JsonRecord): WebhookDraft {
   const meta = asObject(root.meta);
   const custom = asObject(meta.custom_data ?? root.custom_data);
   const data = asObject(root.data);
@@ -404,7 +412,7 @@ function normalizeLemonSqueezy(root: JsonRecord): NormalizedWebhookEvent {
   };
 }
 
-function normalizePaddle(root: JsonRecord): NormalizedWebhookEvent {
+function normalizePaddle(root: JsonRecord): WebhookDraft {
   const data = asObject(root.data);
   const custom = asObject(data.custom_data ?? root.custom_data);
   const details = asObject(data.details);
@@ -552,7 +560,7 @@ function normalizePaddle(root: JsonRecord): NormalizedWebhookEvent {
   };
 }
 
-function normalizeCreem(root: JsonRecord): NormalizedWebhookEvent {
+function normalizeCreem(root: JsonRecord): WebhookDraft {
   const obj = asObject(root.object ?? root.data);
   const orderObj = asObject(obj.order);
   const productObj = asObject(obj.product);
@@ -700,7 +708,7 @@ function normalizeCreem(root: JsonRecord): NormalizedWebhookEvent {
   };
 }
 
-function normalizeGeneric(root: JsonRecord): NormalizedWebhookEvent {
+function normalizeGeneric(root: JsonRecord): WebhookDraft {
   const data = asObject(root.data);
   const eventKind = firstString(root.kind, root.type, root.event, data.kind)?.toLowerCase() ?? "order";
   const isRefund = eventKind.includes("refund");
@@ -817,9 +825,30 @@ function normalizeGeneric(root: JsonRecord): NormalizedWebhookEvent {
   };
 }
 
+function providerEventId(provider: string, root: JsonRecord, reference: string): string {
+  const meta = asObject(root.meta);
+  let explicit: string | undefined;
+  switch (provider) {
+    case "paddle":
+      explicit = firstString(root.event_id, root.eventId);
+      break;
+    case "lemonsqueezy":
+      explicit = firstString(meta.event_id, root.event_id, root.eventId);
+      break;
+    case "creem":
+      explicit = firstString(root.id, root.event_id, root.eventId);
+      break;
+    default:
+      explicit = firstString(root.event_id, root.eventId, root.id);
+      break;
+  }
+  return explicit ?? reference;
+}
+
 /**
  * Normalizes incoming webhook JSON payloads from `lemonsqueezy`, `paddle`, `creem`, or `generic`
  * into a canonical discriminated union (`kind: "order" | "refund"`).
+ * `eventId` is the provider event id, Paddle `event_id`, or the normalized reference.
  */
 export function normalizeWebhookPayload(
   provider: CommerceProvider | string,
@@ -831,18 +860,27 @@ export function normalizeWebhookPayload(
   const normalizedProvider = provider.trim().toLowerCase();
   const root = payload as JsonRecord;
 
+  let draft: WebhookDraft;
   switch (normalizedProvider) {
     case "lemonsqueezy":
-      return normalizeLemonSqueezy(root);
+      draft = normalizeLemonSqueezy(root);
+      break;
     case "paddle":
-      return normalizePaddle(root);
+      draft = normalizePaddle(root);
+      break;
     case "creem":
-      return normalizeCreem(root);
+      draft = normalizeCreem(root);
+      break;
     case "generic":
-      return normalizeGeneric(root);
+      draft = normalizeGeneric(root);
+      break;
     default:
       throw new Error(`Unsupported webhook provider: ${provider}`);
   }
+  return {
+    ...draft,
+    eventId: providerEventId(normalizedProvider, root, draft.reference),
+  };
 }
 
 export { normalizeWebhookPayload as normalizeWebhook };

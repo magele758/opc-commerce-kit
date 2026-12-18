@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -261,6 +262,7 @@ describe("MoR Payment Webhook Verifier & Normalizer", () => {
 
     const normOrder = normalizeWebhookPayload("paddle", JSON.parse(rawPaddleOrder));
     assert.equal(normOrder.kind, "order");
+    assert.equal(normOrder.eventId, "evt_pdl_01");
     assert.equal(normOrder.orderId, "txn_pdl_1001");
     assert.equal(normOrder.grossMinor, 5900);
     assert.equal(normOrder.feeMinor, 345);
@@ -283,6 +285,7 @@ describe("MoR Payment Webhook Verifier & Normalizer", () => {
     });
     const normRefund = normalizeWebhookPayload("paddle", JSON.parse(rawPaddleRefund));
     assert.equal(normRefund.kind, "refund");
+    assert.equal(normRefund.eventId, "evt_pdl_02");
     assert.equal(normRefund.refundId, "adj_pdl_2001");
     assert.equal(normRefund.orderId, "txn_pdl_1001");
     assert.equal(normRefund.amountMinor, 5900);
@@ -603,8 +606,9 @@ describe("SQLite Key Persistence & Full HTTP Commercial Lifecycle", () => {
         },
       });
       const paddleSig = computeWebhookSignature("paddle", rawWebhookOrder, paddleSecret, {
-        timestampSeconds: 1781172000,
+        timestampSeconds: Math.floor(Date.now() / 1000),
       });
+      const opcOsBeforePaddle = opcOsCalls.length;
       const whRes = await fetch(`${baseUrl}/api/v1/webhooks/paddle`, {
         method: "POST",
         headers: {
@@ -614,6 +618,25 @@ describe("SQLite Key Persistence & Full HTTP Commercial Lifecycle", () => {
         body: rawWebhookOrder,
       });
       assert.equal(whRes.status, 200);
+      const whJson = (await whRes.json()) as { ok: boolean; created: boolean; duplicate?: boolean };
+      assert.equal(whJson.ok, true);
+      assert.equal(whJson.created, true);
+      assert.notEqual(whJson.duplicate, true);
+      assert.equal(opcOsCalls.length, opcOsBeforePaddle + 2);
+
+      const whReplay = await fetch(`${baseUrl}/api/v1/webhooks/paddle`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "paddle-signature": paddleSig,
+        },
+        body: rawWebhookOrder,
+      });
+      assert.equal(whReplay.status, 200);
+      const whReplayJson = (await whReplay.json()) as { ok: boolean; duplicate: boolean };
+      assert.equal(whReplayJson.ok, true);
+      assert.equal(whReplayJson.duplicate, true);
+      assert.equal(opcOsCalls.length, opcOsBeforePaddle + 2);
 
       // 6. Record FinOps LLM token cost ($14.00 = 1400)
       // Total COGS = 600 (mor_fee) + 1400 (llm_tokens) = 2000
@@ -1465,5 +1488,501 @@ describe("Ed25519 offline license edge cases", () => {
       valid: false,
       reason: "invalid_public_key",
     });
+  });
+});
+
+describe("P0 webhook replay window and usage envelope", () => {
+  const runSilent = async (args: string[]): Promise<{ code: number; out: string }> => {
+    let buf = "";
+    const code = await runCli(args, {
+      stdout: (chunk) => {
+        buf += chunk;
+      },
+    });
+    return { code, out: buf };
+  };
+
+  function paddleBody(input: {
+    eventId: string;
+    orderId: string;
+    gross: string;
+    product?: string;
+  }): string {
+    return JSON.stringify({
+      event_id: input.eventId,
+      event_type: "transaction.completed",
+      occurred_at: "2026-12-18T00:00:00.000Z",
+      data: {
+        id: input.orderId,
+        customer_id: "ctm_p0",
+        currency_code: "USD",
+        custom_data: { product: input.product ?? "opc-replay", plan: "pro" },
+        details: { totals: { grand_total: input.gross, fee: "0", currency_code: "USD" } },
+      },
+    });
+  }
+
+  async function postPaddle(
+    baseUrl: string,
+    secret: string,
+    raw: string,
+    timestampSeconds: number,
+  ): Promise<{ status: number; json: Record<string, unknown> }> {
+    const sig = computeWebhookSignature("paddle", raw, secret, { timestampSeconds });
+    const res = await fetch(`${baseUrl}/api/v1/webhooks/paddle`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "paddle-signature": sig,
+      },
+      body: raw,
+    });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  }
+
+  it("returns 401 for a Paddle ts older than 300s unless the window is explicitly disabled", async () => {
+    const secret = "pdl_skew_secret";
+    const store = new CommerceStore(":memory:");
+    const app = createCommerceServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      webhookSecrets: { paddle: secret },
+    });
+    const { url } = await app.start(0, "127.0.0.1");
+    const prevSkew = process.env.WEBHOOK_MAX_SKEW_SECONDS;
+    try {
+      const fresh = await postPaddle(
+        url,
+        secret,
+        paddleBody({ eventId: "evt_fresh", orderId: "ord_fresh", gross: "1000" }),
+        Math.floor(Date.now() / 1000),
+      );
+      assert.equal(fresh.status, 200);
+      assert.equal(fresh.json.ok, true);
+
+      const stale = await postPaddle(
+        url,
+        secret,
+        paddleBody({ eventId: "evt_stale", orderId: "ord_stale", gross: "1000" }),
+        Math.floor(Date.now() / 1000) - 3600,
+      );
+      assert.equal(stale.status, 401);
+      assert.equal(
+        store.listOrders("opc-replay").some((order) => order.orderId === "ord_stale"),
+        false,
+      );
+
+      process.env.WEBHOOK_MAX_SKEW_SECONDS = "10";
+      const envStale = await postPaddle(
+        url,
+        secret,
+        paddleBody({ eventId: "evt_env_stale", orderId: "ord_env_stale", gross: "1000" }),
+        Math.floor(Date.now() / 1000) - 30,
+      );
+      assert.equal(envStale.status, 401);
+
+      process.env.WEBHOOK_MAX_SKEW_SECONDS = "10000";
+      const envFresh = await postPaddle(
+        url,
+        secret,
+        paddleBody({ eventId: "evt_env_ok", orderId: "ord_env_ok", gross: "1100" }),
+        Math.floor(Date.now() / 1000) - 30,
+      );
+      assert.equal(envFresh.status, 200);
+    } finally {
+      if (prevSkew === undefined) delete process.env.WEBHOOK_MAX_SKEW_SECONDS;
+      else process.env.WEBHOOK_MAX_SKEW_SECONDS = prevSkew;
+      await app.close();
+      store.close();
+    }
+
+    const openStore = new CommerceStore(":memory:");
+    const openApp = createCommerceServer({
+      store: openStore,
+      host: "127.0.0.1",
+      port: 0,
+      maxSkewSeconds: 0,
+      webhookSecrets: { paddle: secret },
+    });
+    const open = await openApp.start(0, "127.0.0.1");
+    try {
+      const disabled = await postPaddle(
+        open.url,
+        secret,
+        paddleBody({ eventId: "evt_open", orderId: "ord_open", gross: "1200" }),
+        1_600_000_000,
+      );
+      assert.equal(disabled.status, 200);
+      assert.equal(disabled.json.ok, true);
+      assert.equal(openStore.listOrders("opc-replay")[0]?.grossMinor, 1200);
+    } finally {
+      await openApp.close();
+      openStore.close();
+    }
+  });
+
+  it("acks an identical event_id replay once and rejects a conflicting gross", async () => {
+    const calls: string[] = [];
+    const mock = await startMockServer((req) => {
+      calls.push(req.url);
+      return { status: 200, body: { accepted: true } };
+    });
+    const secret = "pdl_replay_secret";
+    const store = new CommerceStore(":memory:");
+    const app = createCommerceServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      webhookSecrets: { paddle: secret },
+      opcOsUrl: mock.url,
+      opcOsToken: "tok_replay",
+      opcOsTrialId: "trial_replay",
+    });
+    const { url } = await app.start(0, "127.0.0.1");
+    try {
+      const raw = paddleBody({ eventId: "evt_same", orderId: "ord_same", gross: "2500" });
+      const now = Math.floor(Date.now() / 1000);
+      const first = await postPaddle(url, secret, raw, now);
+      assert.equal(first.status, 200);
+      assert.equal(first.json.ok, true);
+      assert.equal(first.json.created, true);
+      assert.notEqual(first.json.duplicate, true);
+      assert.equal(calls.length, 2);
+
+      const replay = await postPaddle(url, secret, raw, now);
+      assert.equal(replay.status, 200);
+      assert.equal(replay.json.ok, true);
+      assert.equal(replay.json.duplicate, true);
+      assert.equal(calls.length, 2);
+
+      const changed = paddleBody({ eventId: "evt_same", orderId: "ord_same", gross: "9999" });
+      const conflict = await postPaddle(url, secret, changed, Math.floor(Date.now() / 1000));
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.json.error, "event_id_conflict");
+      assert.equal(calls.length, 2);
+      assert.equal(store.listOrders("opc-replay")[0]?.grossMinor, 2500);
+      assert.equal(store.listOrders("opc-replay").length, 1);
+    } finally {
+      await app.close();
+      store.close();
+      await mock.close();
+    }
+  });
+
+  it("rolls token usage into summary without changing the README margin", async () => {
+    const store = new CommerceStore(":memory:");
+    try {
+      store.recordOrder({
+        product: "opc-studio",
+        orderId: "ord_demo_01",
+        customerId: "cust_demo_01",
+        grossMinor: 4900,
+        feeMinor: 295,
+      });
+      store.recordCost({
+        product: "opc-studio",
+        category: "llm_tokens",
+        amountMinor: 605,
+      });
+      const readme = store.summary("opc-studio");
+      assert.equal(readme.currencies[0]?.grossMinor, 4900);
+      assert.equal(readme.currencies[0]?.costByCategory.mor_fee, 295);
+      assert.equal(readme.currencies[0]?.costByCategory.llm_tokens, 605);
+      assert.equal(readme.currencies[0]?.costMinor, 900);
+      assert.equal(readme.currencies[0]?.netMinor, 4000);
+      assert.equal(readme.currencies[0]?.grossMarginPct, 81.63);
+      assert.equal(readme.sunk_minor, 0);
+      assert.equal(readme.cache_hit_below_70, false);
+      assert.equal(readme.uncached_input_share, undefined);
+
+      store.recordCost({
+        costId: "cost_tokens",
+        product: "opc-usage",
+        category: "llm_tokens",
+        amountMinor: 10,
+        model: "gpt-test",
+        cached_input_tokens: 800000,
+        uncached_input_tokens: 100000,
+        output_tokens: 50,
+        reasoning_tokens: 5,
+        cache_hit_ratio: 8 / 9,
+        outcome: "merged",
+        source: "gateway_export",
+      });
+      store.recordCost({
+        costId: "cost_sunk",
+        product: "opc-usage",
+        category: "infra",
+        amountMinor: 25,
+        outcome: "sunk",
+        source: "manual",
+      });
+      const usage = store.summary("opc-usage");
+      assert.equal(usage.uncached_input_share, 1 / 9);
+      assert.equal(usage.currencies[0]?.uncached_input_share, 1 / 9);
+      assert.equal(usage.cache_hit_below_70, false);
+      assert.equal(usage.currencies[0]?.cache_hit_below_70, false);
+      assert.equal(usage.sunk_minor, 25);
+
+      store.recordCost({
+        product: "opc-cold",
+        category: "llm_tokens",
+        amountMinor: 40,
+        cached_input_tokens: 100,
+        uncached_input_tokens: 900,
+        outcome: "sunk",
+      });
+      const cold = store.summary("opc-cold");
+      assert.equal(cold.uncached_input_share, 0.9);
+      assert.equal(cold.cache_hit_below_70, true);
+      assert.equal(cold.sunk_minor, 40);
+    } finally {
+      store.close();
+    }
+
+    const cliRoot = join(LOCAL_TMP_ROOT, "usage-cli");
+    const cliDb = join(cliRoot, "usage.db");
+    rmSync(cliRoot, { recursive: true, force: true });
+    try {
+      const costRes = await runSilent([
+        "cost",
+        "--db",
+        cliDb,
+        "--product",
+        "opc-cli-usage",
+        "--category",
+        "llm_tokens",
+        "--amount-minor",
+        "15",
+        "--model",
+        "cli-model",
+        "--cached_input_tokens",
+        "800000",
+        "--uncached_input_tokens",
+        "100000",
+        "--output_tokens",
+        "10",
+        "--reasoning_tokens",
+        "1",
+        "--cache_hit_ratio",
+        "0.888888",
+        "--outcome",
+        "merged",
+        "--source",
+        "manual",
+      ]);
+      assert.equal(costRes.code, 0);
+      const cliStore = new CommerceStore(cliDb);
+      try {
+        const cost = cliStore.listCosts("opc-cli-usage")[0];
+        assert.equal(cost?.cached_input_tokens, 800000);
+        assert.equal(cost?.uncached_input_tokens, 100000);
+        assert.equal(cost?.output_tokens, 10);
+        assert.equal(cost?.reasoning_tokens, 1);
+        assert.equal(cost?.model, "cli-model");
+        assert.equal(cost?.outcome, "merged");
+        assert.equal(cost?.source, "manual");
+        assert.equal(cliStore.summary("opc-cli-usage").uncached_input_share, 1 / 9);
+        assert.equal(cliStore.summary("opc-cli-usage").cache_hit_below_70, false);
+      } finally {
+        cliStore.close();
+      }
+    } finally {
+      rmSync(cliRoot, { recursive: true, force: true });
+    }
+
+    const httpStore = new CommerceStore(":memory:");
+    const app = createCommerceServer({ store: httpStore, host: "127.0.0.1", port: 0 });
+    const { url } = await app.start(0, "127.0.0.1");
+    try {
+      const res = await fetch(`${url}/api/v1/costs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          product: "opc-http-usage",
+          category: "llm_tokens",
+          amountMinor: 8,
+          model: "http-model",
+          cached_input_tokens: 100,
+          uncached_input_tokens: 900,
+          outcome: "sunk",
+          source: "gateway_export",
+        }),
+      });
+      assert.equal(res.status, 201);
+      const body = (await res.json()) as { cost: { cached_input_tokens: number; outcome: string } };
+      assert.equal(body.cost.cached_input_tokens, 100);
+      assert.equal(body.cost.outcome, "sunk");
+      const summaryRes = await fetch(`${url}/api/v1/summary?product=opc-http-usage`);
+      const summary = (await summaryRes.json()) as {
+        uncached_input_share: number;
+        cache_hit_below_70: boolean;
+        sunk_minor: number;
+      };
+      assert.equal(summary.uncached_input_share, 0.9);
+      assert.equal(summary.cache_hit_below_70, true);
+      assert.equal(summary.sunk_minor, 8);
+    } finally {
+      await app.close();
+      httpStore.close();
+    }
+  });
+
+  it("migrates legacy commerce_costs rows with nullable usage columns", () => {
+    const root = join(LOCAL_TMP_ROOT, "legacy-costs");
+    const dbPath = join(root, "legacy.db");
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true });
+    try {
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE commerce_costs (
+          cost_id TEXT PRIMARY KEY,
+          product TEXT NOT NULL,
+          category TEXT NOT NULL,
+          currency TEXT NOT NULL,
+          amount_minor INTEGER NOT NULL,
+          note TEXT NOT NULL,
+          at TEXT NOT NULL,
+          reference TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )
+      `);
+      legacy
+        .prepare(
+          `INSERT INTO commerce_costs (
+             cost_id, product, category, currency, amount_minor, note, at, reference, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "cost_old",
+          "opc-legacy",
+          "infra",
+          "USD",
+          100,
+          "old row",
+          "2026-01-01T00:00:00.000Z",
+          "ref",
+          "2026-01-01T00:00:00.000Z",
+        );
+      legacy.close();
+
+      const store = new CommerceStore(dbPath);
+      try {
+        const old = store.listCosts("opc-legacy")[0];
+        assert.equal(old?.amountMinor, 100);
+        assert.equal(old?.model, null);
+        assert.equal(old?.cached_input_tokens, null);
+        assert.equal(old?.outcome, null);
+        assert.equal(old?.source, null);
+        store.recordCost({
+          product: "opc-legacy",
+          category: "llm_tokens",
+          amountMinor: 5,
+          cached_input_tokens: 800000,
+          uncached_input_tokens: 100000,
+        });
+        const summary = store.summary("opc-legacy");
+        assert.equal(summary.uncached_input_share, 1 / 9);
+        assert.equal(summary.currencies[0]?.costMinor, 105);
+        assert.equal(summary.cache_hit_below_70, false);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails doctor when an AI product has no llm_tokens or unsigned generic is allowed in production", async () => {
+    const guarded = buildDoctorReport({
+      nodeVersion: "v23.6.0",
+      dbPath: "/tmp/commerce.db",
+      dbIntegrity: "ok",
+      keyId: "abcdef012345",
+      ordersCount: 1,
+      activeLicensesCount: 1,
+      nodeEnv: "production",
+      allowUnsignedGeneric: "1",
+      aiProduct: "opc-ai",
+      llmTokensMinorByProduct: { "opc-ai": 0 },
+    });
+    assert.equal(guarded.ok, false);
+    assert.match(guarded.warnings.join("\n"), /毛利未扣模型用量/);
+
+    const root = join(LOCAL_TMP_ROOT, "doctor-ai");
+    const dbPath = join(root, "doctor.db");
+    rmSync(root, { recursive: true, force: true });
+    const prevNode = process.env.NODE_ENV;
+    const prevAllow = process.env.ALLOW_UNSIGNED_GENERIC;
+    const store = new CommerceStore(dbPath);
+    store.recordOrder({
+      product: "opc-ai",
+      orderId: "ord_ai",
+      customerId: "cust_ai",
+      grossMinor: 4900,
+      feeMinor: 295,
+    });
+    store.close();
+
+    const mem = new CommerceStore(":memory:");
+    mem.recordOrder({
+      product: "opc-ai",
+      orderId: "ord_ai_http",
+      customerId: "cust_ai",
+      grossMinor: 1000,
+    });
+    const app = createCommerceServer({ store: mem, host: "127.0.0.1", port: 0 });
+    const { url } = await app.start(0, "127.0.0.1");
+    try {
+      delete process.env.NODE_ENV;
+      delete process.env.ALLOW_UNSIGNED_GENERIC;
+
+      const byProduct = await fetch(`${url}/api/v1/doctor?aiProduct=opc-ai`);
+      assert.equal(byProduct.status, 200);
+      const byProductJson = (await byProduct.json()) as { ok: boolean; warnings: string[] };
+      assert.equal(byProductJson.ok, false);
+      assert.match(byProductJson.warnings.join("\n"), /毛利未扣模型用量/);
+
+      const byProducts = await fetch(`${url}/api/v1/doctor?aiProducts=opc-ai`);
+      const byProductsJson = (await byProducts.json()) as { ok: boolean; warnings: string[] };
+      assert.equal(byProductsJson.ok, false);
+      assert.match(byProductsJson.warnings.join("\n"), /毛利未扣模型用量/);
+
+      const missing = await runSilent(["doctor", "--db", dbPath, "--ai-product", "opc-ai"]);
+      assert.equal(missing.code, 1);
+      assert.match(missing.out, /毛利未扣模型用量/);
+      assert.equal((JSON.parse(missing.out) as { ok: boolean }).ok, false);
+
+      const withCost = new CommerceStore(dbPath);
+      withCost.recordCost({
+        product: "opc-ai",
+        category: "llm_tokens",
+        amountMinor: 605,
+      });
+      withCost.close();
+
+      const covered = await runSilent(["doctor", "--db", dbPath, "--ai-product", "opc-ai"]);
+      assert.equal(covered.code, 0);
+
+      process.env.NODE_ENV = "production";
+      delete process.env.ALLOW_UNSIGNED_GENERIC;
+      const prodOnly = await runSilent(["doctor", "--db", dbPath, "--ai-product", "opc-ai"]);
+      assert.equal(prodOnly.code, 0);
+
+      process.env.ALLOW_UNSIGNED_GENERIC = "1";
+      const unsafe = await runSilent(["doctor", "--db", dbPath]);
+      assert.equal(unsafe.code, 1);
+      assert.equal((JSON.parse(unsafe.out) as { ok: boolean }).ok, false);
+    } finally {
+      if (prevNode === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNode;
+      if (prevAllow === undefined) delete process.env.ALLOW_UNSIGNED_GENERIC;
+      else process.env.ALLOW_UNSIGNED_GENERIC = prevAllow;
+      await app.close();
+      mem.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -33,6 +34,8 @@ export interface CommerceServerOptions {
   port?: number;
   webhookSecrets?: Partial<Record<CommerceProvider, string>>;
   allowUnsignedGeneric?: boolean;
+  /** Paddle `ts` replay window. `0` disables it. Default 300, or `WEBHOOK_MAX_SKEW_SECONDS`. */
+  maxSkewSeconds?: number;
   opcOsUrl?: string;
   opcOsToken?: string;
   opcOsTrialId?: string;
@@ -149,6 +152,34 @@ function resolveSignatureHeader(
     case "generic":
       return firstHeader(req, "x-webhook-signature", "x-signature");
   }
+}
+
+function resolveWebhookMaxSkewSeconds(explicit: number | undefined): number | undefined {
+  const normalize = (value: number): number | undefined => {
+    if (!Number.isFinite(value)) return 300;
+    if (value === 0) return undefined;
+    return value;
+  };
+  if (explicit !== undefined) {
+    return normalize(explicit);
+  }
+  const envRaw = process.env.WEBHOOK_MAX_SKEW_SECONDS;
+  if (envRaw !== undefined && envRaw.trim() !== "") {
+    const parsed = Number(envRaw.trim());
+    if (Number.isFinite(parsed)) {
+      return parsed === 0 ? undefined : parsed;
+    }
+  }
+  return 300;
+}
+
+function pickBody(body: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(body, key)) {
+      return body[key];
+    }
+  }
+  return undefined;
 }
 
 export function createCommerceServer(options?: CommerceServerOptions): CommerceServerInstance {
@@ -293,8 +324,10 @@ export function createCommerceServer(options?: CommerceServerOptions): CommerceS
           options?.allowUnsignedGeneric === true ||
           process.env.ALLOW_UNSIGNED_GENERIC === "1";
 
+        const maxSkewSeconds = resolveWebhookMaxSkewSeconds(options?.maxSkewSeconds);
         const verified = verifyWebhookSignature(providerRaw, rawBody, sigHeader, secret, {
           allowUnsignedGeneric,
+          ...(maxSkewSeconds !== undefined ? { maxSkewSeconds } : {}),
         });
         if (!verified) {
           const missingGenericSecret =
@@ -310,30 +343,61 @@ export function createCommerceServer(options?: CommerceServerOptions): CommerceS
 
         const payload = parseJsonBody(rawBody);
         const normalized = normalizeWebhookPayload(providerRaw, payload);
-
-        if (normalized.kind === "order") {
-          const { order, license, created } = store.recordOrder(normalized);
-          const sync = await maybeAutoSyncOrder(order);
+        const eventId = normalized.eventId.trim() || normalized.reference;
+        const bodySha256 = createHash("sha256").update(rawBody).digest("hex");
+        const claim = store.claimWebhookEvent({
+          provider: providerRaw,
+          eventId,
+          bodySha256,
+        });
+        if (claim === "duplicate") {
           sendJson(res, 200, {
             ok: true,
-            kind: "order",
-            created,
-            order,
-            license,
-            sync,
+            duplicate: true,
+            kind: normalized.kind,
+            provider: providerRaw,
+            eventId,
+          });
+          return;
+        }
+        if (claim === "conflict") {
+          sendJson(res, 409, {
+            ok: false,
+            error: "event_id_conflict",
+            provider: providerRaw,
+            eventId,
           });
           return;
         }
 
-        const { refund, license, created } = store.recordRefund(normalized);
-        sendJson(res, 200, {
-          ok: true,
-          kind: "refund",
-          created,
-          refund,
-          license,
-        });
-        return;
+        try {
+          if (normalized.kind === "order") {
+            const { order, license, created } = store.recordOrder(normalized);
+            const sync = await maybeAutoSyncOrder(order);
+            sendJson(res, 200, {
+              ok: true,
+              kind: "order",
+              created,
+              order,
+              license,
+              sync,
+            });
+            return;
+          }
+
+          const { refund, license, created } = store.recordRefund(normalized);
+          sendJson(res, 200, {
+            ok: true,
+            kind: "refund",
+            created,
+            refund,
+            license,
+          });
+          return;
+        } catch (err) {
+          store.releaseWebhookEvent(providerRaw, eventId);
+          throw err;
+        }
       }
 
       // GET /api/v1/refunds
@@ -381,6 +445,26 @@ export function createCommerceServer(options?: CommerceServerOptions): CommerceS
           note: typeof body.note === "string" ? body.note : undefined,
           at: typeof body.at === "string" ? body.at : undefined,
           reference: typeof body.reference === "string" ? body.reference : undefined,
+          model: pickBody(body, "model") as string | null | undefined,
+          cached_input_tokens: pickBody(body, "cached_input_tokens", "cachedInputTokens") as
+            | number
+            | null
+            | undefined,
+          uncached_input_tokens: pickBody(body, "uncached_input_tokens", "uncachedInputTokens") as
+            | number
+            | null
+            | undefined,
+          output_tokens: pickBody(body, "output_tokens", "outputTokens") as number | null | undefined,
+          reasoning_tokens: pickBody(body, "reasoning_tokens", "reasoningTokens") as
+            | number
+            | null
+            | undefined,
+          cache_hit_ratio: pickBody(body, "cache_hit_ratio", "cacheHitRatio") as
+            | number
+            | null
+            | undefined,
+          outcome: pickBody(body, "outcome") as string | null | undefined,
+          source: pickBody(body, "source") as string | null | undefined,
         });
         sendJson(res, created ? 201 : 200, { cost, created });
         return;
@@ -570,6 +654,18 @@ export function createCommerceServer(options?: CommerceServerOptions): CommerceS
         });
 
         sendJson(res, syncResult.ok ? 200 : 502, syncResult);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/doctor") {
+        const report = store.buildDoctor({
+          ...(options?.dbPath ? { dbPath: options.dbPath } : {}),
+          nodeEnv: process.env.NODE_ENV,
+          allowUnsignedGeneric: process.env.ALLOW_UNSIGNED_GENERIC,
+          aiProduct: parsedUrl.searchParams.getAll("aiProduct"),
+          aiProducts: parsedUrl.searchParams.getAll("aiProducts"),
+        });
+        sendJson(res, 200, report);
         return;
       }
 
